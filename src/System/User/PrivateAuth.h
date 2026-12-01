@@ -10,4 +10,4 @@ HRESULT OpenAuthSessionMode( const NexusAuthContextV1 *, UserTransport &, NexusA
 
 // S_OK restores current user-only credentials into an independently cancelable
 // session. S_FALSE means the caller must initialize normally. No title state is shared.
-HRESULT RestoreUserOnlySession( AuthSession &target );
+HRESULT RestoreUserOnlySession( AuthSession &target, std::string_view accountId );

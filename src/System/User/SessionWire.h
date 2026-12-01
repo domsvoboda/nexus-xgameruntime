@@ -6,6 +6,7 @@
 #include <set>
 #include <cstring>
 #include <memory>
+#include <new>
 
 namespace nexus::auth::wire
 {
@@ -114,7 +115,7 @@ inline HRESULT ResolveClient( UserTransport &transport, const TicketRequest &req
     client = *value;
     return S_OK;
 }
-inline HRESULT Resolve( UserTransport &transport, const TicketRequest &request, Binding &binding, const std::atomic<bool> &cancel )
+inline HRESULT Resolve( UserTransport &transport, const TicketRequest &request, Binding &binding, const std::atomic<bool> &cancel ) try
 {
     binding = {};
     XmlNode response;
@@ -137,7 +138,9 @@ inline HRESULT Resolve( UserTransport &transport, const TicketRequest &request, 
     if ( cancel ) return E_ABORT;
     binding = std::move( value ); return S_OK;
 }
-inline HRESULT TicketsFor( UserTransport &transport, const TicketRequest &request, Tickets &tickets, const std::atomic<bool> &cancel )
+catch ( const std::bad_alloc & ) { return E_OUTOFMEMORY; }
+catch ( ... ) { return E_FAIL; }
+inline HRESULT TicketsFor( UserTransport &transport, const TicketRequest &request, Tickets &tickets, const std::atomic<bool> &cancel ) try
 {
     tickets = {};
     XmlNode response;
@@ -160,8 +163,12 @@ inline HRESULT TicketsFor( UserTransport &transport, const TicketRequest &reques
     if ( cancel ) return E_ABORT;
     tickets = std::move( value ); return S_OK;
 }
-inline HRESULT Validate( UserTransport &transport, const TicketRequest &request, const std::atomic<bool> &cancel )
+catch ( const std::bad_alloc & ) { return E_OUTOFMEMORY; }
+catch ( ... ) { return E_FAIL; }
+inline HRESULT Validate( UserTransport &transport, const TicketRequest &request, const std::atomic<bool> &cancel ) try
 {
     XmlNode output; return Call( transport, request, "validate", output, cancel );
 }
+catch ( const std::bad_alloc & ) { return E_OUTOFMEMORY; }
+catch ( ... ) { return E_FAIL; }
 }

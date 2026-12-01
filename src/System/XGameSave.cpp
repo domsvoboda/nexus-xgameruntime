@@ -148,6 +148,8 @@ struct XGameSaveProvider
     WCHAR canonical_root[4096];
 };
 
+HRESULT SaveTransport::ValidateAccount( XUserHandle user ) { return user->ValidateBinding(); }
+
 static SaveConflictChoice show_save_conflict( const WCHAR *details );
 
 /* A launch opting out stays local for the lifetime of the save implementation.
@@ -1785,7 +1787,7 @@ static HRESULT cloud_delete( struct XGameSaveProvider *provider, const char *nam
      * authoritative baseline under the lease before removing a container that
      * another device changed or created. Older force/files paths retain their
      * previous explicit-delete behavior. */
-    if ( provider->managed_auto )
+    if ( provider->managed_auto || *provider->package_family )
     {
         container_state absent{};
         const container_state *baseline = expected;
@@ -1794,7 +1796,12 @@ static HRESULT cloud_delete( struct XGameSaveProvider *provider, const char *nam
             absent.name = const_cast<char *>( name );
             baseline = &absent;
         }
-        hr = save_verify_remote_baseline( provider, baseline );
+        hr = save_verify_remote_baseline( provider, baseline, *provider->package_family != 0 );
+        if ( hr == S_FALSE )
+        {
+            free( enc );
+            return cloud_unlock( provider, FALSE );
+        }
         if ( FAILED( hr ) )
         {
             free( enc );
@@ -1930,7 +1937,7 @@ static HRESULT cloud_sync( struct XGameSaveProvider *provider )
                           .Authorization( provider->user, "http://xboxlive.com", &provider->auth ) ) )
         return hr;
 
-    if ( FAILED( hr = flush_deferred_deletes( provider ) ) ) return hr;
+    if ( FAILED( hr = flush_deferred_deletes( provider, true ) ) ) return hr;
 
 list_again:
     if ( FAILED( hr = cloud_request( provider, "GET", "", NULL, NULL, 0, &status, &buffer, &size ) ) ) return hr;
@@ -2720,34 +2727,30 @@ static HRESULT prepare_read( struct read_request *req )
     if ( FAILED( lock.status ) ) return lock.status;
     struct container_state state;
     char path[2048];
-    SIZE_T size = 0, offset;
+    SIZE_T size = 0, offset = 0;
     UINT32 count;
     HRESULT hr;
 
-    EnterCriticalSection( &req->container->provider->cs );
     if ( FAILED( hr = load_state( req->container->provider, req->container->name, &state ) ) )
     {
         free_state( &state );
-        LeaveCriticalSection( &req->container->provider->cs );
         if ( hr == HRESULT_FROM_WIN32( ERROR_FILE_NOT_FOUND ) || hr == HRESULT_FROM_WIN32( ERROR_PATH_NOT_FOUND ) )
             hr = req->names ? E_GS_BLOB_NOT_FOUND : ( req->preparedCount = 0, req->preparedSize = 0, S_OK );
         return hr;
     }
     count = req->names ? req->count : state.count;
-    for ( UINT32 i = 0; i < count; i++ )
+    if ( count > ( SIZE_MAX - 1 ) / sizeof( XGameSaveBlob ) ) hr = E_GS_UPDATE_TOO_BIG;
+    else size = offset = count * sizeof( XGameSaveBlob );
+    for ( UINT32 i = 0; SUCCEEDED( hr ) && i < count; ++i )
     {
-        struct blob_entry *entry = req->names ? find_blob( &state, req->names[i] ) : &state.blobs[i];
-        if ( !entry )
-        {
-            free_state( &state );
-            LeaveCriticalSection( &req->container->provider->cs );
-            return E_GS_BLOB_NOT_FOUND;
-        }
-        size += sizeof( XGameSaveBlob ) + strlen( entry->name ) + 1 + entry->size;
+        const auto *entry = req->names ? find_blob( &state, req->names[i] ) : &state.blobs[i];
+        if ( !entry ) { hr = E_GS_BLOB_NOT_FOUND; break; }
+        const SIZE_T nameSize = strlen( entry->name ) + 1;
+        if ( nameSize > SIZE_MAX - 1 - size || entry->size > SIZE_MAX - 1 - size - nameSize )
+        { hr = E_GS_UPDATE_TOO_BIG; break; }
+        size += nameSize + entry->size;
     }
-    if ( !( req->prepared = static_cast<std::remove_reference_t<decltype( req->prepared )>>( calloc( 1, size + 1 ) ) ) )
-        hr = E_OUTOFMEMORY;
-    offset = count * sizeof( XGameSaveBlob );
+    if ( SUCCEEDED( hr ) && !( req->prepared = static_cast<BYTE *>( calloc( 1, size + 1 ) ) ) ) hr = E_OUTOFMEMORY;
     for ( UINT32 i = 0; SUCCEEDED( hr ) && i < count; i++ )
     {
         struct blob_entry *entry = req->names ? find_blob( &state, req->names[i] ) : &state.blobs[i];
@@ -2757,7 +2760,8 @@ static HRESULT prepare_read( struct read_request *req )
         blob->info.name = ( const char * )( ULONG_PTR )offset;
         strcpy( ( char * )req->prepared + offset, entry->name );
         offset += strlen( entry->name ) + 1;
-        blob_path( req->container->provider, req->container->name, entry->name, path, sizeof( path ) );
+        if ( !blob_path( req->container->provider, req->container->name, entry->name, path, sizeof( path ) ) )
+        { hr = E_OUTOFMEMORY; break; }
         if ( FAILED( hr = read_file( path, &data, &dataSize ) ) ) break;
         blob->info.size = std::min<SIZE_T>( dataSize, entry->size );
         blob->data = ( UINT8 * )( ULONG_PTR )offset;
@@ -2766,7 +2770,6 @@ static HRESULT prepare_read( struct read_request *req )
         free( data );
     }
     free_state( &state );
-    LeaveCriticalSection( &req->container->provider->cs );
     req->preparedSize = size;
     req->preparedCount = count;
     return hr;
@@ -2818,7 +2821,7 @@ static struct read_request *create_read_request( struct XGameSaveContainer *cont
     return req;
 }
 
-static HRESULT submit_update( struct XGameSaveUpdate *update, bool uploadAsync = true )
+static HRESULT submit_update( struct XGameSaveUpdate *update )
 {
     struct XGameSaveProvider *provider = update->container->provider;
     save_cs_lock local( &provider->cs );
@@ -2918,7 +2921,7 @@ static HRESULT submit_update( struct XGameSaveUpdate *update, bool uploadAsync =
         if ( SUCCEEDED( hr ) ) hr = save_state( &transaction.staged, &state );
     }
     if ( SUCCEEDED( hr ) ) hr = transaction.commit();
-    if ( SUCCEEDED( hr ) && provider->cloud && uploadAsync )
+    if ( SUCCEEDED( hr ) && provider->cloud )
     {
         queue_upload( provider, state.name );
     }

@@ -5,6 +5,7 @@
 #include "../../../include/nexus/legacy-gamesave.h"
 #include "../../../include/nexus/auth-session.h"
 #include "../User/PrivateAuth.h"
+#include "../User/SessionWire.h"
 #include "../../Runtime/LegacyServiceConfig.h"
 #include <appmodel.h>
 #include <memory>
@@ -99,19 +100,80 @@ static bool legacy_save_credentials_fresh(const XUser &user)
     return user.credentialExpiry > user.transport.SessionTime() + minimum_remaining_filetime;
 }
 
+static HRESULT legacy_save_authorization(XUser &user, const char *audience, bool refresh, char **out)
+{
+    *out = nullptr;
+    WCHAR *wide = nullptr;
+    auto audienceW = utf8_to_wide(audience);
+    if (!audienceW) return E_OUTOFMEMORY;
+    auto hr = user.GetAuthorization(audienceW, &wide, refresh);
+    free(audienceW);
+    if (SUCCEEDED(hr))
+    {
+        const auto size = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, wide, -1, nullptr, 0, nullptr, nullptr);
+        if (!size) hr = HRESULT_FROM_WIN32(GetLastError());
+        else if (!(*out = static_cast<char *>(calloc(size, 1)))) hr = E_OUTOFMEMORY;
+        else if (!WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, wide, -1, *out, size, nullptr, nullptr))
+        {
+            hr = HRESULT_FROM_WIN32(GetLastError());
+            SecureZeroMemory(*out, size);
+            free(*out);
+            *out = nullptr;
+        }
+    }
+    if (wide) { SecureZeroMemory(wide, wcslen(wide) * sizeof(WCHAR)); free(wide); }
+    return hr;
+}
+
+static legacy_save_user open_legacy_save_user(UserTransport &, const nexus::auth::TicketRequest &,
+    HRESULT &, std::string_view expected_account = {});
+
 class LegacySaveTransport final : public SaveTransport
 {
     DefaultSaveTransport defaults;
+    std::mutex session_lock;
     legacy_save_user user{nullptr, release_legacy_save_user};
-    std::atomic<bool> authorization_rejected{false};
-public:
-    bool SupportsDeferredDeletes() const override { return true; }
+    bool authorization_rejected = false;
 
-    void RetainUser(legacy_save_user session) { user = std::move(session); }
+    // Select and retain the session under session_lock so each request keeps
+    // the proof key that was used to obtain its token.
+    HRESULT ensure_session(XUserHandle original, bool need_credentials) try
+    {
+        auto &active = user ? *user : *original;
+        auto hr = active.ValidateBinding();
+        const bool fresh = legacy_save_credentials_fresh(active);
+        if (SUCCEEDED(hr) && (!need_credentials || fresh)) return S_OK;
+        if (hr != nexus::auth::wire::Expired && (fresh || (FAILED(hr) && hr != E_ACCESSDENIED))) return hr;
+        if (active.tickets.accountId.empty()) return E_ACCESSDENIED;
+        auto replacement = open_legacy_save_user(active.transport, active.ticketRequest, hr, active.tickets.accountId);
+        if (!replacement) return hr;
+        if (replacement->xuid != active.xuid) return E_ACCESSDENIED;
+        user = std::move(replacement);
+        authorization_rejected = false;
+        return S_OK;
+    }
+    catch (const std::bad_alloc &) { return E_OUTOFMEMORY; }
+    catch (...) { return E_FAIL; }
+
+    HRESULT authorization_locked(XUserHandle original, const char *audience, char **out)
+    {
+        *out = nullptr;
+        auto hr = ensure_session(original, true);
+        if (FAILED(hr)) return hr;
+        hr = legacy_save_authorization(user ? *user : *original, audience, authorization_rejected, out);
+        if (SUCCEEDED(hr)) authorization_rejected = false;
+        return hr;
+    }
+
+public:
+    explicit LegacySaveTransport(legacy_save_user session = {nullptr, release_legacy_save_user})
+        : user(std::move(session)) {}
+
+    bool SupportsDeferredDeletes() const override { return true; }
 
     ~LegacySaveTransport() override
     {
-        if (!user || authorization_rejected.load(std::memory_order_relaxed)) return;
+        if (!user || authorization_rejected) return;
         /* The provider has joined its worker and released its user handle. */
         auto &cache = get_legacy_save_user_cache();
         std::lock_guard lock(cache.mutex);
@@ -124,39 +186,47 @@ public:
     void CloseUser(XUserHandle user) override {defaults.CloseUser(user);}
     bool CanResolveConflicts() const override {return defaults.CanResolveConflicts();}
     SaveConflictChoice ResolveConflict(const WCHAR *details) override {return defaults.ResolveConflict(details);}
-    HRESULT Authorization(XUserHandle user,const char *audience,char **out) override
+
+    HRESULT ValidateAccount(XUserHandle original) override
     {
-        if(!out) return E_POINTER;
-        *out=nullptr;
-        auto hr=user->ValidateBinding();
-        if(FAILED(hr)) return hr;
-        if(!legacy_save_credentials_fresh(*user)) return E_ACCESSDENIED;
-        WCHAR *wide=nullptr;
-        auto audienceW=utf8_to_wide(audience);
-        if(!audienceW) return E_OUTOFMEMORY;
-        hr=user->GetAuthorization(audienceW,&wide); free(audienceW);
-        if(SUCCEEDED(hr))
-        {
-            const auto size=WideCharToMultiByte(CP_UTF8,WC_ERR_INVALID_CHARS,wide,-1,nullptr,0,nullptr,nullptr);
-            if(size<1 || !(*out=static_cast<char*>(calloc(size,1)))) hr=E_OUTOFMEMORY;
-            else if(!WideCharToMultiByte(CP_UTF8,WC_ERR_INVALID_CHARS,wide,-1,*out,size,nullptr,nullptr)) hr=E_UNEXPECTED;
-        }
-        if(wide) {SecureZeroMemory(wide,wcslen(wide)*sizeof(WCHAR));free(wide);}
-        if(SUCCEEDED(hr)) hr=user->ValidateBinding();
-        if(FAILED(hr) && *out) {SecureZeroMemory(*out,strlen(*out));free(*out);*out=nullptr;}
+        std::lock_guard lock(session_lock);
+        return ensure_session(original, false);
+    }
+
+    HRESULT Authorization(XUserHandle original,const char *audience,char **out) override
+    {
+        if (!out) return E_POINTER;
+        std::lock_guard lock(session_lock);
+        auto hr = authorization_locked(original, audience, out);
+        if (SUCCEEDED(hr)) hr = (user ? *user : *original).ValidateBinding();
+        if (FAILED(hr) && *out) { SecureZeroMemory(*out, strlen(*out)); free(*out); *out = nullptr; }
         return hr;
     }
-    HRESULT SignedRequest(XUserHandle user,const char *method,const char *url,const char *authorization,
+
+    HRESULT SignedRequest(XUserHandle original,const char *method,const char *url,const char *,
                           const char *headers,const void *body,DWORD bodySize,DWORD *status,BYTE **out,SIZE_T *size) override
     {
-        *out=nullptr; *size=0; *status=0;
-        auto hr=user->ValidateBinding();
-        if(SUCCEEDED(hr) && !legacy_save_credentials_fresh(*user)) hr=E_ACCESSDENIED;
-        if(SUCCEEDED(hr)) hr=auth_signed_request(user,method,url,authorization,headers,body,bodySize,status,out,size);
-        /* A live account lease can outlast a rejected storage authorization. */
-        if (*status == 401) authorization_rejected.store(true, std::memory_order_relaxed);
-        if(SUCCEEDED(hr)) hr=user->ValidateBinding();
-        if(FAILED(hr) && *out) {SecureZeroMemory(*out,*size);free(*out);*out=nullptr;*size=0;}
+        *out = nullptr; *size = 0; *status = 0;
+        char *authorization = nullptr;
+        legacy_save_user active{nullptr, release_legacy_save_user};
+        HRESULT hr;
+        {
+            std::lock_guard lock(session_lock);
+            hr = authorization_locked(original, "http://xboxlive.com", &authorization);
+            if (FAILED(hr)) return hr;
+            active.reset(user ? user.get() : original);
+            active->AddRef();
+        }
+        hr = auth_signed_request(active.get(), method, url, authorization, headers, body, bodySize, status, out, size);
+        SecureZeroMemory(authorization, strlen(authorization));
+        free(authorization);
+        if (*status == 401)
+        {
+            std::lock_guard lock(session_lock);
+            if (active.get() == (user ? user.get() : original)) authorization_rejected = true;
+        }
+        if (SUCCEEDED(hr)) hr = active->ValidateBinding();
+        if (FAILED(hr) && *out) { SecureZeroMemory(*out, *size); free(*out); *out = nullptr; *size = 0; }
         return hr;
     }
 };
@@ -228,18 +298,66 @@ static HRESULT legacy_snapshot_changes(XGameSaveProvider *provider,const legacy_
     return S_OK;
 }
 
-static legacy_save_user get_legacy_save_user(const NexusAuthContextV1 &context, HRESULT &hr)
+static legacy_save_user open_legacy_save_user(UserTransport &transport, const nexus::auth::TicketRequest &context,
+    HRESULT &hr, std::string_view expected_account)
 {
-    /* Check out the idle account session exclusively. Concurrent providers
-     * own separate XUsers, and validation and network work run outside the lock. */
+    nexus::auth::TicketRequest request{context.provider, "", context.package, "", 0, context.title};
+    request.userOnly = true;
+    request.correlation = GetTickCount64();
+    const std::atomic<bool> cancel{false};
+    nexus::auth::Binding binding;
+    hr = transport.ResolveSession(request, binding, cancel);
+    if (FAILED(hr)) return {nullptr, release_legacy_save_user};
+    if (binding.account.size() != 64 || binding.accountId.empty() || !binding.generation ||
+        binding.expires <= transport.SessionTime())
+        hr = E_UNEXPECTED;
+    else if (!expected_account.empty() && binding.accountId != expected_account)
+        hr = E_ACCESSDENIED;
+    if (FAILED(hr)) return {nullptr, release_legacy_save_user};
+
+    legacy_save_user user(new XUser(transport), release_legacy_save_user);
+    user->AddRef();
+    user->selectedAccount = true;
+    request.account = binding.account;
+    request.generation = binding.generation;
+    user->ticketRequest = std::move(request);
+    nexus::GameConfiguration config;
+    config.packageFamilyName = context.package;
+    user->SetConfiguration(config);
+    if (FAILED(hr = user->Initialize(XUserAddOptions::AddDefaultUserSilently))) return {nullptr, release_legacy_save_user};
+    hr = RestoreUserOnlySession(*user, binding.accountId);
+    if (hr == S_FALSE) hr = user->InitializeNetwork(XUserAddOptions::AddDefaultUserSilently);
+    user->initResult = hr;
+    user->initDone = 1;
+    if (FAILED(hr)) return {nullptr, release_legacy_save_user};
+    if (user->tickets.accountId != binding.accountId || !legacy_save_credentials_fresh(*user))
+    {
+        hr = E_ACCESSDENIED;
+        return {nullptr, release_legacy_save_user};
+    }
+
+    char *authorization = nullptr;
+    hr = legacy_save_authorization(*user, "http://xboxlive.com", false, &authorization);
+    if (authorization) { SecureZeroMemory(authorization, strlen(authorization)); free(authorization); }
+    if (SUCCEEDED(hr)) hr = user->ValidateBinding();
+    if (FAILED(hr) || !user->xuid)
+    {
+        if (SUCCEEDED(hr)) hr = E_ACCESSDENIED;
+        return {nullptr, release_legacy_save_user};
+    }
+    return user;
+}
+
+static legacy_save_user get_legacy_save_user(const nexus::auth::TicketRequest &context, HRESULT &hr)
+{
+    /* Check out the idle session exclusively. Validate outside the cache lock. */
     legacy_save_user user(nullptr, release_legacy_save_user);
     {
         auto &cache = get_legacy_save_user_cache();
         std::lock_guard lock(cache.mutex);
         const auto &idle = cache.idle;
-        if (idle && idle->ticketRequest.provider == context.provider &&
-            idle->ticketRequest.package == context.package_family &&
-            idle->ticketRequest.title == context.title_id)
+        if (idle && idle->ticketRequest.provider == context.provider && idle->ticketRequest.package == context.package &&
+            idle->ticketRequest.title == context.title)
             user = std::move(cache.idle);
     }
     if (user && legacy_save_credentials_fresh(*user) && SUCCEEDED(user->ValidateBinding()))
@@ -247,45 +365,7 @@ static legacy_save_user get_legacy_save_user(const NexusAuthContextV1 &context, 
         hr = S_OK;
         return user;
     }
-    user.reset();
-
-    NexusAuthBindingV1 binding{sizeof(binding), 1};
-    hr = NexusAuthResolveUserOnlyAccount(&context, GetTickCount64(), &binding);
-    if (FAILED(hr)) return {nullptr, release_legacy_save_user};
-    if (binding.size != sizeof(binding) || binding.version != 1 ||
-        strnlen(binding.account_handle, sizeof(binding.account_handle)) != 64 ||
-        !binding.account_generation || binding.expires_filetime <= GetUserTransport().SessionTime())
-    {
-        hr = E_UNEXPECTED;
-        return {nullptr, release_legacy_save_user};
-    }
-
-    user.reset(new XUser);
-    user->AddRef();
-    user->selectedAccount = true;
-    user->ticketRequest = {context.provider, binding.account_handle, context.package_family, "",
-                           binding.account_generation, context.title_id, false};
-    user->ticketRequest.userOnly = true;
-    nexus::GameConfiguration config;
-    config.packageFamilyName = context.package_family;
-    user->SetConfiguration(config);
-    if (FAILED(hr = user->Initialize(XUserAddOptions::AddDefaultUserSilently))) return {nullptr, release_legacy_save_user};
-    hr = RestoreUserOnlySession(*user);
-    if (hr == S_FALSE) hr = user->InitializeNetwork(XUserAddOptions::AddDefaultUserSilently);
-    user->initResult = hr;
-    user->initDone = 1;
-    if (FAILED(hr)) return {nullptr, release_legacy_save_user};
-
-    LegacySaveTransport transport;
-    char *authorization = nullptr;
-    hr = transport.Authorization(user.get(), "http://xboxlive.com", &authorization);
-    if (authorization) { SecureZeroMemory(authorization,strlen(authorization)); free(authorization); }
-    if (FAILED(hr) || !user->xuid)
-    {
-        if (SUCCEEDED(hr)) hr = E_ACCESSDENIED;
-        return {nullptr, release_legacy_save_user};
-    }
-    return user;
+    return open_legacy_save_user(GetUserTransport(), context, hr);
 }
 
 static int32_t legacy_save_open_impl(const char *scid,void **out)
@@ -297,20 +377,19 @@ static int32_t legacy_save_open_impl(const char *scid,void **out)
         std::string family; UINT32 title=0;
         auto hr=legacy_save_context(scid,family,title);
         if(FAILED(hr)) return hr;
-        NexusAuthContextV1 context{sizeof(context),1,"https://xsts.auth.xboxlive.com","",family.c_str(),"",0,title,0};
+        nexus::auth::TicketRequest context{"https://xsts.auth.xboxlive.com", "", family, "", 0, title};
         auto user = get_legacy_save_user(context, hr);
         if (!user) return hr;
-        auto owned_transport = std::make_unique<LegacySaveTransport>();
-        auto &transport = *owned_transport;
+        auto *session = user.get();
+        auto transport = std::make_unique<LegacySaveTransport>(std::move(user));
         XGameSaveProviderHandle provider=nullptr;
         legacy_save_snapshot before;
-        hr=initialize_provider(user.get(),scid,&provider,family.c_str(),&transport,legacy_snapshot_take,&before);
+        hr=initialize_provider(session,scid,&provider,family.c_str(),transport.get(),legacy_snapshot_take,&before);
         if(FAILED(hr)) return hr;
         std::unique_ptr<XGameSaveProvider,decltype(&close_provider)> ownedProvider(provider,close_provider);
-        provider->owns_transport=TRUE; owned_transport.release();
+        provider->owns_transport=TRUE; transport.release();
         if(FAILED(hr=legacy_snapshot_changes(provider,before))) return hr;
         if(FAILED(hr=legacy_save_check(provider))) return hr;
-        transport.RetainUser(std::move(user));
         *out=ownedProvider.release(); return S_OK;
     }
     catch(const std::bad_alloc &) {return E_OUTOFMEMORY;}
@@ -450,6 +529,7 @@ static int32_t NEXUS_SAVE_CALL legacy_save_read_many(void *handle,const char *co
     auto request=create_read_request(container,const_cast<const char**>(names),count);
     if(!request) return E_OUTOFMEMORY;
     hr=prepare_read(request);
+    if(SUCCEEDED(hr)) hr=legacy_save_check(container->provider);
     if(SUCCEEDED(hr))
     {
         auto blobs=reinterpret_cast<XGameSaveBlob*>(request->prepared);

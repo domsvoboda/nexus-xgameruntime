@@ -7,10 +7,21 @@
 class LegacyLeaseTransport final : public UserTransport
 {
 public:
+    HRESULT validation = S_OK;
+    unsigned resolutions = 0;
+    HRESULT ResolveSession(const nexus::auth::TicketRequest &request, nexus::auth::Binding &binding,
+                           const std::atomic<bool> &) override
+    {
+        ++resolutions;
+        CHECK("renewal-preserves-package-and-mode", request.userOnly && request.package == "Nexus.ClosedFixture" &&
+              request.title == 4660 && request.account.empty() && !request.generation);
+        binding = {std::string(64, 'b'), "fixture-different-account", 2, SessionTime() + 1200000000ull};
+        return S_OK;
+    }
     HRESULT Backend(UINT16,const char *,UINT16,char **,UINT16 *) override {return E_NOTIMPL;}
     HRESULT Http(const WCHAR *,const WCHAR *,char *,const WCHAR *,const WCHAR **,BYTE **,SIZE_T *) override {return E_NOTIMPL;}
     HRESULT HttpRaw(const WCHAR *,const WCHAR *,const WCHAR *,const void *,DWORD,DWORD *,BYTE **,SIZE_T *) override {return E_NOTIMPL;}
-    HRESULT ValidateSession(const nexus::auth::TicketRequest &,const std::atomic<bool> &) override {return S_OK;}
+    HRESULT ValidateSession(const nexus::auth::TicketRequest &,const std::atomic<bool> &) override {return validation;}
 };
 
 static void check_submit(XGameSaveProvider &provider)
@@ -82,6 +93,15 @@ static void check_submit(XGameSaveProvider &provider)
     CHECK("legacy-delete-worker-wakeup",WaitForSingleObject(provider.upload_event,0)==WAIT_OBJECT_0);
     free_upload(provider.uploads);provider.uploads=nullptr;
     provider.transport = previous_transport;
+
+    user.ticketRequest = {"https://xsts.auth.xboxlive.com", "fixture-lease", "Nexus.ClosedFixture", "", 1, 4660};
+    user.ticketRequest.userOnly = true;
+    user.tickets.accountId = "fixture-original-account";
+    user.credentialExpiry = lease.SessionTime();
+    lease.validation = nexus::auth::wire::Expired;
+    CHECK("renewal-rejects-account-switch", legacy_transport.ValidateAccount(&user) == E_ACCESSDENIED);
+    CHECK("renewal-attempted-on-expired-binding", lease.resolutions == 1);
+    CHECK("renewal-keeps-original-user", user.ticketRequest.generation == 1 && user.tickets.accountId == "fixture-original-account");
     CloseHandle(provider.upload_event);provider.upload_event=nullptr;provider.upload_thread=nullptr;
     DeleteCriticalSection(&provider.cloud_cs);
     provider.user=nullptr;provider.owns_transport=FALSE;provider.cloud=FALSE;

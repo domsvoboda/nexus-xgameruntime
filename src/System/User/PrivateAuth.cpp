@@ -373,7 +373,7 @@ HRESULT OpenAuthSessionMode( const NexusAuthContextV1 *context, UserTransport &t
     {
         auto session = std::make_unique<NexusAuthSession>( transport );
         session->ticketRequest = { context->provider, context->account_handle, context->package_family,
-                                  context->client_id, context->account_generation, context->title_id, false };
+                                  context->client_id ? context->client_id : "", context->account_generation, context->title_id, false };
         session->ticketRequest.userOnly = userOnly;
         nexus::GameConfiguration config;
         if ( !userOnly ) { config.titleId = context->title_id; config.msaAppId = context->client_id; }
@@ -420,7 +420,7 @@ static int32_t ResolveAccountMode( const NexusAuthContextV1 *context,
          !Empty( context->account_handle ) || context->account_generation ) return E_INVALIDARG;
     try
     {
-        nexus::auth::TicketRequest request{ context->provider, "", context->package_family, context->client_id, 0, context->title_id };
+        nexus::auth::TicketRequest request{ context->provider, "", context->package_family, context->client_id ? context->client_id : "", 0, context->title_id };
         request.correlation = correlation;
         request.userOnly = userOnly;
         nexus::auth::Binding binding;
@@ -510,7 +510,7 @@ extern "C" int32_t NEXUS_AUTH_CALL NexusAuthGetResultClaims( uint32_t version, c
     return S_OK;
 }
 
-HRESULT RestoreUserOnlySession( AuthSession &target )
+HRESULT RestoreUserOnlySession( AuthSession &target, std::string_view accountId )
 {
     if (!target.selectedAccount || !target.ticketRequest.userOnly || target.cancelled ||
         target.userToken || target.deviceToken || target.endpoints) return S_FALSE;
@@ -531,6 +531,7 @@ HRESULT RestoreUserOnlySession( AuthSession &target )
         &candidate->transport!=&target.transport || !origin.userOnly || candidate->titleToken ||
         origin.provider!=request.provider || origin.package!=request.package ||
         origin.title!=request.title || origin.client!=request.client ||
+        accountId.empty() || candidate->tickets.accountId!=accountId ||
         !candidate->key || !candidate->proofKey || !candidate->deviceToken || !candidate->userToken ||
         !candidate->xuid || !candidate->endpointsLen ||
         std::min(candidate->tickets.expires,candidate->credentialExpiry)<=target.transport.SessionTime()+600000000ull)
