@@ -1402,7 +1402,7 @@ static HRESULT record_cloud_commit( struct XGameSaveProvider *provider, const st
 }
 
 static HRESULT cloud_upload_data( struct XGameSaveProvider *provider, struct container_state *state, BYTE **snapshot,
-                                  SIZE_T *snapshot_sizes, BOOL verify_baseline = TRUE )
+                                  SIZE_T *snapshot_sizes, BOOL verify_baseline = TRUE, BOOL *superseded = nullptr )
 {
     char path[2048], blob[2048], timestamp[48], *enc, *encDisplay, *json, *p;
     SIZE_T size, jsonSize = 32;
@@ -1410,6 +1410,7 @@ static HRESULT cloud_upload_data( struct XGameSaveProvider *provider, struct con
     DWORD status;
     HRESULT hr = S_OK;
 
+    if ( superseded ) *superseded = FALSE;
     if ( !provider->cloud ) return S_FALSE;
     save_remote_lock remote( provider );
     if ( FAILED( remote.status ) ) return remote.status;
@@ -1420,7 +1421,11 @@ static HRESULT cloud_upload_data( struct XGameSaveProvider *provider, struct con
         container_state current{};
         hr = load_state( provider, state->name, &current );
         if ( SUCCEEDED( hr ) && ( !current.dirty || !state->dirty || current.revision != state->revision ||
-             strcmp( current.incarnation, state->incarnation ) ) ) hr = E_GS_CONTAINER_NOT_IN_SYNC;
+             strcmp( current.incarnation, state->incarnation ) ) )
+        {
+            if ( superseded ) *superseded = TRUE;
+            hr = E_GS_CONTAINER_NOT_IN_SYNC;
+        }
         /* A completed older upload may only advance this queued write's
          * remote baseline; that does not invalidate its immutable payload. */
         if ( SUCCEEDED( hr ) ) lstrcpynA( state->remote, current.remote, sizeof( state->remote ) );
@@ -1700,12 +1705,13 @@ static DWORD WINAPI upload_worker( void *context )
                 free_upload( upload );
                 continue;
             }
+            BOOL superseded = FALSE;
             hr = FAILED( gate.status ) ? gate.status :
-                 cloud_upload_data( provider, &upload->state, upload->data, upload->sizes );
-            if ( FAILED( hr ) )
+                 cloud_upload_data( provider, &upload->state, upload->data, upload->sizes, TRUE, &superseded );
+            if ( FAILED( hr ) && !superseded )
             {
                 if ( hr == E_GS_CONTAINER_NOT_IN_SYNC )
-                    SaveStatus( "background upload skipped: superseded snapshot or changed remote baseline; dirty save "
+                    SaveStatus( "background upload skipped: changed remote baseline; dirty save "
                                 "retained.\n" );
                 else
                     WARN( "background upload failed, hr %#lx; dirty save retained for retry at the next submit or "

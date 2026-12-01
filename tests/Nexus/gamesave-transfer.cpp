@@ -464,6 +464,40 @@ static void updated_during_upload( BOOL files )
     read_progress( b, "latest-snapshot", FALSE );
     close_provider( b );
 }
+static void superseded_snapshot_status( BOOL files )
+{
+    printf( "CASE superseded snapshot status files=%d\n", files );
+    memset( &remote, 0, sizeof( remote ) );
+    auto p = device( files, "superseded-status" );
+    seed( p, "old-progress", TRUE );
+    auto old = snapshot_upload( p, "Save" );
+    CHECK( "superseded-old-snapshot", old != NULL );
+    seed( p, "latest-progress", TRUE );
+    container_state current{};
+    CHECK( "superseded-load-current", load_state( p, "Save", &current ) == S_OK );
+    current.revision++;
+    CHECK( "superseded-save-revision", save_state( p, &current ) == S_OK );
+    free_state( &current );
+    BOOL superseded = FALSE;
+    HRESULT hr = cloud_upload_data( p, &old->state, old->data, old->sizes, TRUE, &superseded );
+    CHECK( "obsolete-hresult-preserved", hr == E_GS_CONTAINER_NOT_IN_SYNC );
+    CHECK( "obsolete-is-not-cloud-failure", superseded && remote.calls == 0 );
+    free_upload( old );
+    read_progress( p, "latest-progress", TRUE );
+    auto latest = snapshot_upload( p, "Save" );
+    CHECK( "superseded-latest-snapshot", latest != NULL );
+    remote.fail_metadata = TRUE;
+    hr = cloud_upload_data( p, &latest->state, latest->data, latest->sizes, TRUE, &superseded );
+    CHECK( "real-failure-is-not-superseded", FAILED( hr ) && !superseded );
+    free_upload( latest );
+    read_progress( p, "latest-progress", TRUE );
+    remote.fail_metadata = FALSE;
+    CHECK( "superseded-retry-load", load_state( p, "Save", &current ) == S_OK );
+    CHECK( "latest-progress-still-uploads", cloud_upload( p, &current ) == S_OK );
+    free_state( &current );
+    read_progress( p, "latest-progress", FALSE );
+    close_provider( p );
+}
 static void failed_close_and_retry( BOOL files )
 {
     struct XGameSaveProvider *a, *b;
@@ -721,6 +755,7 @@ int main( void )
         failed_release( files );
         release_does_not_ack_upload( files );
         updated_during_upload( files );
+        superseded_snapshot_status( files );
         failed_close_and_retry( files );
     }
     file_views_roundtrip();
