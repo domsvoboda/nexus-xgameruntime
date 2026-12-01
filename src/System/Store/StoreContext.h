@@ -579,7 +579,7 @@ static StoreContextFactory factory;
 
 } // namespace nexus_store_context
 
-extern "C" HRESULT WINAPI DllGetActivationFactory( HSTRING class_id, void **out )
+HRESULT nexus_store_get_activation_factory( HSTRING class_id, void **out )
 {
     UINT32 length;
     const WCHAR *name = WindowsGetStringRawBuffer( class_id, &length );
@@ -591,9 +591,4 @@ extern "C" HRESULT WINAPI DllGetActivationFactory( HSTRING class_id, void **out 
          memcmp( name, supported, length * sizeof( WCHAR ) ) ) return CLASS_E_CLASSNOTAVAILABLE;
     *out = static_cast<nexus_store_context::IActivationFactory_ *>( &nexus_store_context::factory );
     return S_OK;
-}
-
-extern "C" HRESULT WINAPI DllCanUnloadNow( void )
-{
-    return S_FALSE;
 }
