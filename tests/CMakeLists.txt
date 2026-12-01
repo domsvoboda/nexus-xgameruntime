@@ -366,3 +366,9 @@ target_link_libraries(nexus_windows-title-auth PRIVATE xgameruntime-impl nexus-x
 target_compile_features(nexus_windows-title-auth PRIVATE cxx_std_23)
 target_link_options(nexus_windows-title-auth PRIVATE -static -static-libgcc -static-libstdc++)
 set_target_properties(nexus_windows-title-auth PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+
+add_executable(nexus_popups Nexus/popups.cpp ../src/System/Ui/Popups.cpp)
+target_link_libraries(nexus_popups PRIVATE runtimeobject ole32 uuid user32 gdi32)
+target_compile_features(nexus_popups PRIVATE cxx_std_23)
+target_link_options(nexus_popups PRIVATE -static -static-libgcc -static-libstdc++)
+set_target_properties(nexus_popups PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")

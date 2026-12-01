@@ -57,11 +57,11 @@ static bool activeOperation()
 int main()
 {
     void *unknown=nullptr;
-    CHECK(DllGetActivationFactory(nullptr,nullptr)==E_POINTER);
+    CHECK(nexus_store_get_activation_factory(nullptr,nullptr)==E_POINTER);
     HSTRING name=nullptr;
     const WCHAR *className=L"Windows.Services.Store.StoreContext";
     CHECK(WindowsCreateString(className,wcslen(className),&name)==S_OK);
-    CHECK(DllGetActivationFactory(name,&unknown)==S_OK && unknown);
+    CHECK(nexus_store_get_activation_factory(name,&unknown)==S_OK && unknown);
     WindowsDeleteString(name);
     if(!unknown)return 1;
     auto *activation=static_cast<IActivationFactory_ *>(unknown);
