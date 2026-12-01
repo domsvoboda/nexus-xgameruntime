@@ -231,7 +231,7 @@ static HRESULT http_request_raw_impl( const WCHAR *method, const WCHAR *url, con
     URL_COMPONENTS uc = {
         .dwStructSize = sizeof( URL_COMPONENTS ), .dwHostNameLength = MAXDWORD, .dwUrlPathLength = MAXDWORD };
     HINTERNET connection = NULL, request = NULL, session = NULL;
-    DWORD size = sizeof( DWORD );
+    DWORD size = sizeof( DWORD ), protocols = 0;
     WCHAR *hostName = NULL;
     BYTE *tmpBuffer;
     SIZE_T capacity = 0, declared = 0;
@@ -252,6 +252,9 @@ static HRESULT http_request_raw_impl( const WCHAR *method, const WCHAR *url, con
 
     if ( !( session = WinHttpOpen( USER_AGENT, WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME,
                                    WINHTTP_NO_PROXY_BYPASS, 0 ) ) )
+        goto error;
+    if ( !WinHttpSetOption( session, WINHTTP_OPTION_ENABLE_HTTP_PROTOCOL, &protocols, sizeof( protocols ) ) &&
+         GetLastError() != ERROR_WINHTTP_INVALID_OPTION )
         goto error;
     if ( !( connection = WinHttpConnect( session, hostName, uc.nPort, 0 ) ) ) goto error;
     if ( !( request = WinHttpOpenRequest( connection, method, uc.lpszUrlPath, NULL, WINHTTP_NO_REFERER,
