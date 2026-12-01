@@ -372,3 +372,11 @@ target_link_libraries(nexus_popups PRIVATE runtimeobject ole32 uuid user32 gdi32
 target_compile_features(nexus_popups PRIVATE cxx_std_23)
 target_link_options(nexus_popups PRIVATE -static -static-libgcc -static-libstdc++)
 set_target_properties(nexus_popups PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+
+add_executable(nexus_http-reuse Nexus/http-reuse.cpp)
+add_dependencies(nexus_http-reuse xgameruntime-idl)
+target_include_directories(nexus_http-reuse PRIVATE "${IDL_BINARY_DIR}" "${PROJECT_SOURCE_DIR}/include")
+target_link_libraries(nexus_http-reuse PRIVATE xgameruntime-common winhttp crypt32 runtimeobject ole32)
+target_compile_features(nexus_http-reuse PRIVATE cxx_std_23)
+target_link_options(nexus_http-reuse PRIVATE -static -static-libgcc -static-libstdc++)
+set_target_properties(nexus_http-reuse PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
