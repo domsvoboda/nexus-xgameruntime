@@ -32,6 +32,17 @@ static const GUID IID_IAsyncOperation_StoreAppLicense = { 0x3866370b, 0xafc6, 0x
 
 enum : int { STATUS_STARTED = 0, STATUS_COMPLETED = 1, STATUS_CANCELED = 2, STATUS_ERROR = 3 };
 
+static UINT32 next_store_operation_id()
+{
+    static std::atomic<UINT32> next{ 0 };
+    UINT32 value;
+    do
+    {
+        value = next.fetch_add( 1, std::memory_order_relaxed ) + 1;
+    } while ( !value );
+    return value;
+}
+
 static const HRESULT E_ILLEGAL_METHOD_CALL_ = static_cast<HRESULT>( 0x8000000E );
 static const HRESULT E_ILLEGAL_DELEGATE_ASSIGNMENT_ = static_cast<HRESULT>( 0x80000018 );
 #ifndef RO_E_CLOSED
@@ -241,6 +252,7 @@ public:
 
 class AppLicenseOperation final : public IAsyncOperation_StoreAppLicense, public IAsyncInfo_
 {
+    const UINT32 operation_id = next_store_operation_id();
     std::atomic<ULONG> refs{ 1 };
     SRWLOCK lock = SRWLOCK_INIT;
     int status = STATUS_STARTED;
@@ -402,7 +414,7 @@ public:
     HRESULT STDMETHODCALLTYPE get_Id( UINT32 *id ) override
     {
         if ( !id ) return E_POINTER;
-        *id = 1;
+        *id = operation_id;
         return S_OK;
     }
     HRESULT STDMETHODCALLTYPE get_Status( int *value ) override

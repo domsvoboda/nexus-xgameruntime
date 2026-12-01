@@ -90,6 +90,11 @@ int main()
     CHECK(activeOperation());
     verdict=E_ACCESSDENIED;
     auto *failed=new AppLicenseOperation;
+    auto *other = new AppLicenseOperation;
+    UINT32 failed_id = 0, other_id = 0;
+    CHECK(failed->get_Id(&failed_id) == S_OK && failed_id &&
+          other->get_Id(&other_id) == S_OK && other_id && failed_id != other_id);
+    other->Release();
     Handler failedHandler;
     CHECK(failed->put_Completed(&failedHandler)==S_OK);
     CHECK(failed->start()==S_OK);
