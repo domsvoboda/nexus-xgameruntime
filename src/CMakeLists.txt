@@ -34,6 +34,8 @@ target_sources(xgameruntime-impl PRIVATE
         System/XPackage.cpp
         System/XGameSave.cpp
         System/XUser.cpp
+        System/User/AuthSession.cpp
+        System/User/PrivateAuth.cpp
         System/User/Presence.cpp
         HttpClient.cpp
         System/XThreading.cpp

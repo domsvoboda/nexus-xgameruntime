@@ -108,6 +108,10 @@ struct save_upload
 struct XGameSaveProvider
 {
     SaveTransport *transport;
+    BOOL owns_transport;
+    char package_family[257];
+    char **legacy_changed;
+    UINT32 legacy_changed_count;
     XUserHandle user;
     char *scid;
     char root[2048];
@@ -938,7 +942,7 @@ static HRESULT cloud_request( struct XGameSaveProvider *provider, const char *me
 
     snprintf( url, sizeof( url ), "%s%s", provider->base, path );
     snprintf( headers, sizeof( headers ), "x-xbl-contract-version: 107\r\nx-xbl-pfn: %s\r\n%s",
-              GetSavePackageFamilyName(), extraHeaders ? extraHeaders : "" );
+              *provider->package_family ? provider->package_family : GetSavePackageFamilyName(), extraHeaders ? extraHeaders : "" );
     auto &transport = GetSaveTransport( provider );
     hr = limit ? transport.ReadAtomBounded( provider->user, url, provider->auth, headers, limit, signatureLock,
                                             status, buffer, bufferSize )
@@ -1655,6 +1659,7 @@ static void queue_upload( struct XGameSaveProvider *provider, const char *name )
     if ( !( upload = snapshot_upload( provider, name ) ) )
     {
         WARN( "cannot snapshot cloud upload; durable dirty index retained for retry.\n" );
+        if ( provider->owns_transport ) SaveStatus( "nexus-uwp-saves: upload pending retained=1\n" );
         return;
     }
     for ( tail = &provider->uploads; *tail; tail = &( *tail )->next )
@@ -1710,6 +1715,8 @@ static DWORD WINAPI upload_worker( void *context )
             {
                 if ( SUCCEEDED( hr ) ) hr = flush_deferred_delete( provider, upload->state.name );
                 if ( FAILED( hr ) ) WARN( "cloud deletion failed, hr %#lx; deletion retained for retry.\n", hr );
+                if ( FAILED( hr ) && provider->owns_transport )
+                    SaveStatus( "nexus-uwp-saves: upload hr=%08lx retained=1\n", hr );
                 free_upload( upload );
                 continue;
             }
@@ -1723,6 +1730,8 @@ static DWORD WINAPI upload_worker( void *context )
                 else
                     WARN( "background upload failed, hr %#lx; dirty save retained for retry at the next submit or "
                           "explicit shutdown.\n", hr );
+                if ( provider->owns_transport )
+                    SaveStatus( "nexus-uwp-saves: upload hr=%08lx retained=1\n", hr );
             }
             free_upload( upload );
         }
@@ -2132,6 +2141,7 @@ static void save_provider_discard( XGameSaveProvider *provider )
 {
     if ( !provider ) return;
     if ( provider->user ) GetSaveTransport( provider ).CloseUser( provider->user );
+    if ( provider->owns_transport ) delete provider->transport;
     DeleteCriticalSection( &provider->cs );
     free( provider->scid );
     free( provider );
@@ -2230,6 +2240,7 @@ static HRESULT start_cloud_provider( XGameSaveProvider *provider, BOOL fallback_
     {
         ERR( "cloud sync failed, hr %#lx; local saves only for this session.\n", hr );
         if ( provider->locked ) cloud_unlock( provider, FALSE );
+        if ( *provider->package_family ) return hr;
         cloud_disable( provider );
         return S_OK;
     }
@@ -2270,15 +2281,16 @@ static HRESULT start_cloud_provider( XGameSaveProvider *provider, BOOL fallback_
 }
 
 static HRESULT initialize_provider( XUserHandle user, const char *configurationId, XGameSaveProviderHandle *out,
-                                    SaveTransport *transport = NULL )
+                                    const char *package = nullptr, SaveTransport *transport = nullptr,
+                                    HRESULT (*before_sync)(XGameSaveProvider *,void *) = nullptr, void *sync_context = nullptr )
 {
     struct XGameSaveProvider *candidate, *provider;
     XUserHandle duplicated = NULL;
     BOOL created = FALSE, reentrant = FALSE;
     HRESULT hr;
     if ( !user || !configurationId || !out ) return E_INVALIDARG;
-    const BOOL cloud = GetSavePackageFamilyName() != NULL;
-    const BOOL managed = cloud && sync_mode() == SYNC_AUTO;
+    const BOOL cloud = package != NULL || GetSavePackageFamilyName() != NULL;
+    const BOOL managed = !package && cloud && sync_mode() == SYNC_AUTO;
     if ( FAILED( hr = ( x_user_impl )->XUserDuplicateHandle( user, &duplicated ) ) ) return hr;
     candidate = save_provider_alloc( duplicated, xuser_get_xuid( user ), configurationId, NULL, transport );
     if ( !candidate )
@@ -2287,6 +2299,9 @@ static HRESULT initialize_provider( XUserHandle user, const char *configurationI
         return E_OUTOFMEMORY;
     }
 
+    if ( package ) lstrcpynA( candidate->package_family, package, sizeof( candidate->package_family ) );
+    if ( before_sync && FAILED( hr = before_sync( candidate, sync_context ) ) )
+    { destroy_provider( candidate ); return hr; }
     candidate->cloud = cloud;
     if ( !managed )
     {
@@ -2350,6 +2365,8 @@ static BOOL flush_dirty_upload( struct XGameSaveProvider *provider, const char *
         hr = cloud_upload( provider, &state );
         if ( FAILED( hr ) ) WARN( "final cloud upload failed, hr %#lx; dirty save retained.\n", hr );
     }
+    if ( context && FAILED( hr ) && SUCCEEDED( *static_cast<HRESULT *>( context ) ) )
+        *static_cast<HRESULT *>( context ) = hr;
     free_state( &state );
     return TRUE;
 }
@@ -2359,6 +2376,7 @@ static BOOL flush_dirty_upload( struct XGameSaveProvider *provider, const char *
 static void destroy_provider( struct XGameSaveProvider *provider )
 {
     if ( !provider ) return;
+    HRESULT final_result = S_OK;
     if ( provider->upload_thread )
     {
         EnterCriticalSection( &provider->cs );
@@ -2366,9 +2384,13 @@ static void destroy_provider( struct XGameSaveProvider *provider )
         SetEvent( provider->upload_event );
         LeaveCriticalSection( &provider->cs );
         WaitForSingleObject( provider->upload_thread, INFINITE );
+        /* Includes snapshots that could not be allocated and genuine upload
+         * failures. One final attempt, never a busy retry loop. */
         HRESULT deleted = flush_deferred_deletes( provider );
         if ( FAILED( deleted ) ) WARN( "pending cloud deletion retained, hr %#lx.\n", deleted );
-        enumerate_local( provider, flush_dirty_upload, NULL );
+        final_result = deleted;
+        HRESULT enumerated = enumerate_local( provider, flush_dirty_upload, &final_result );
+        if ( SUCCEEDED( final_result ) && FAILED( enumerated ) ) final_result = enumerated;
         CloseHandle( provider->upload_thread );
         CloseHandle( provider->upload_event );
         /* No worker remains, so a later auth refresh must not touch cloud_cs. */
@@ -2376,11 +2398,17 @@ static void destroy_provider( struct XGameSaveProvider *provider )
         provider->upload_event = NULL;
         DeleteCriticalSection( &provider->cloud_cs );
     }
-    cloud_unlock( provider, FALSE );
+    HRESULT released = cloud_unlock( provider, FALSE );
+    if ( SUCCEEDED( final_result ) && FAILED( released ) ) final_result = released;
+    if ( provider->owns_transport )
+        SaveStatus( "nexus-uwp-saves: final-sync hr=%08lx\n", final_result );
     if ( provider->user ) GetSaveTransport( provider ).CloseUser( provider->user );
+    if ( provider->owns_transport ) delete provider->transport;
     DeleteCriticalSection( &provider->cs );
     free( provider->auth );
     free( provider->scid );
+    for (UINT32 i=0;i<provider->legacy_changed_count;++i) free(provider->legacy_changed[i]);
+    free(provider->legacy_changed);
     free( provider );
 }
 
@@ -2766,7 +2794,7 @@ static struct read_request *create_read_request( struct XGameSaveContainer *cont
     return req;
 }
 
-static HRESULT submit_update( struct XGameSaveUpdate *update )
+static HRESULT submit_update( struct XGameSaveUpdate *update, bool uploadAsync = true )
 {
     struct XGameSaveProvider *provider = update->container->provider;
     save_cs_lock local( &provider->cs );
@@ -2866,7 +2894,7 @@ static HRESULT submit_update( struct XGameSaveUpdate *update )
         if ( SUCCEEDED( hr ) ) hr = save_state( &transaction.staged, &state );
     }
     if ( SUCCEEDED( hr ) ) hr = transaction.commit();
-    if ( SUCCEEDED( hr ) && provider->cloud )
+    if ( SUCCEEDED( hr ) && provider->cloud && uploadAsync )
     {
         queue_upload( provider, state.name );
     }
@@ -3618,3 +3646,5 @@ IXGameSaveImpl *GetGameSaveInterface() noexcept
     static XGameSaveImpl save;
     return &save;
 }
+
+#include "GameSave/Legacy.h"

@@ -243,7 +243,10 @@
       "dll-foreign-result"
     ],
     "addedChecks": [
-      "adapter-key-initialization"
+      "adapter-key-initialization",
+      "optional-issued-privileges",
+      "optional-absent-privileges",
+      "optional-malformed-privileges-rejected"
     ]
   },
   "authLogger": {

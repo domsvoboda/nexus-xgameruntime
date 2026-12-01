@@ -11,3 +11,12 @@ EXPORTS
 XodusSaveFilesMonitor
 DllGetActivationFactory
 DllCanUnloadNow
+    NexusAuthResolveAccount
+    NexusAuthResolveClient
+    NexusAuthValidateAccount
+    NexusAuthValidateUserOnlyAccount
+    NexusGetLegacyGameSaveApi
+    NexusAuthGetResultClaims
+    NexusAuthGetUserOnlyApi
+    NexusAuthResolveUserOnlyAccount
+    NexusAuthGetApi
