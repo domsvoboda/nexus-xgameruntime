@@ -6,6 +6,11 @@
 #include <memory>
 #include <mutex>
 
+namespace nexus
+{
+HRESULT DeferGameSaveContainerDelete( XGameSaveProviderHandle provider, const char *name );
+}
+
 class XGameSaveLegacyView;
 
 class XGameSaveImpl final : public IXGameSaveImpl4

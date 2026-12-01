@@ -102,6 +102,7 @@ struct save_upload
     struct container_state state;
     BYTE **data;
     SIZE_T *sizes;
+    BOOL deleting;
 };
 
 struct XGameSaveProvider
@@ -752,6 +753,8 @@ static HRESULT ensure_incarnation( container_state *state )
         return E_FAIL;
     return S_OK;
 }
+#include "GameSave/DeferredDeletes.h"
+
 static BOOL same_save_version( const container_state *a, const container_state *b )
 {
     return a->revision == b->revision && !strcmp( a->incarnation, b->incarnation ) && a->dirty == b->dirty &&
@@ -759,6 +762,8 @@ static BOOL same_save_version( const container_state *a, const container_state *
 }
 static HRESULT current_save_version( XGameSaveProvider *provider, const container_state *expected )
 {
+    HRESULT allowed = check_no_pending_delete( provider, expected->name );
+    if ( FAILED( allowed ) ) return allowed;
     container_state current{};
     HRESULT hr = load_state( provider, expected->name, &current );
     if ( SUCCEEDED( hr ) && !same_save_version( expected, &current ) ) hr = E_GS_CONTAINER_NOT_IN_SYNC;
@@ -779,7 +784,7 @@ public:
                         BOOL expected_exists = FALSE ) : provider( p )
     {
         save_cs_lock local( &p->cs ); save_root_lock root( p );
-        initial = root.status;
+        initial = FAILED( root.status ) ? root.status : check_no_pending_delete( p, name );
         if ( SUCCEEDED( initial ) ) { observed = TRUE; initial = load_state( p, name, &captured ); }
         if ( expected && ( expected_exists != SUCCEEDED( initial ) ||
              ( expected_exists && !same_save_version( expected, &captured ) ) ) ) initial = E_GS_CONTAINER_NOT_IN_SYNC;
@@ -793,6 +798,8 @@ public:
     HRESULT check() const
     {
         if ( FAILED( status() ) ) return status();
+        HRESULT allowed = check_no_pending_delete( provider, captured.name );
+        if ( FAILED( allowed ) ) return allowed;
         container_state current{};
         HRESULT now = load_state( provider, captured.name, &current );
         BOOL absent = now == HRESULT_FROM_WIN32( ERROR_FILE_NOT_FOUND ) || now == HRESULT_FROM_WIN32( ERROR_PATH_NOT_FOUND );
@@ -1362,6 +1369,12 @@ static HRESULT record_cloud_commit( struct XGameSaveProvider *provider, const st
 {
     save_cs_lock local( &provider->cs ); save_root_lock lock( provider );
     if ( FAILED( lock.status ) ) return lock.status;
+    /* A durable local deletion may complete while this upload is in flight.
+     * Its cloud deletion owns the retired container after this upload releases the gate. */
+    const HRESULT deletion_status = pending_delete( provider, uploaded->name );
+    if ( deletion_status == S_OK ) return S_OK;
+    if ( FAILED( deletion_status ) ) return deletion_status;
+
     container_state current{};
     HRESULT hr = load_state( provider, uploaded->name, &current );
     if ( SUCCEEDED( hr ) && strcmp( current.incarnation, uploaded->incarnation ) ) hr = E_GS_CONTAINER_NOT_IN_SYNC;
@@ -1403,7 +1416,9 @@ static HRESULT cloud_upload_data( struct XGameSaveProvider *provider, struct con
         save_cs_lock local( &provider->cs ); save_root_lock lock( provider );
         if ( FAILED( lock.status ) ) return lock.status;
         container_state current{};
-        hr = load_state( provider, state->name, &current );
+        hr = check_no_pending_delete( provider, state->name );
+        if ( hr == E_GS_CONTAINER_NOT_IN_SYNC && superseded ) *superseded = TRUE;
+        if ( SUCCEEDED( hr ) ) hr = load_state( provider, state->name, &current );
         if ( SUCCEEDED( hr ) && ( !current.dirty || !state->dirty || current.revision != state->revision ||
              strcmp( current.incarnation, state->incarnation ) ) )
         {
@@ -1614,7 +1629,7 @@ static void cancel_pending_upload( struct XGameSaveProvider *provider, const cha
     struct save_upload **entry = &provider->uploads, *old;
     while ( *entry )
     {
-        if ( strcmp( ( *entry )->state.name, name ) )
+        if ( ( *entry )->deleting || strcmp( ( *entry )->state.name, name ) )
         {
             entry = &( *entry )->next;
             continue;
@@ -1690,8 +1705,16 @@ static DWORD WINAPI upload_worker( void *context )
                 continue;
             }
             BOOL superseded = FALSE;
-            hr = FAILED( gate.status ) ? gate.status :
-                 cloud_upload_data( provider, &upload->state, upload->data, upload->sizes, TRUE, &superseded );
+            hr = gate.status;
+            if ( upload->deleting )
+            {
+                if ( SUCCEEDED( hr ) ) hr = flush_deferred_delete( provider, upload->state.name );
+                if ( FAILED( hr ) ) WARN( "cloud deletion failed, hr %#lx; deletion retained for retry.\n", hr );
+                free_upload( upload );
+                continue;
+            }
+            if ( SUCCEEDED( hr ) )
+                hr = cloud_upload_data( provider, &upload->state, upload->data, upload->sizes, TRUE, &superseded );
             if ( FAILED( hr ) && !superseded )
             {
                 if ( hr == E_GS_CONTAINER_NOT_IN_SYNC )
@@ -1880,6 +1903,8 @@ static HRESULT cloud_sync( struct XGameSaveProvider *provider )
     if ( FAILED( hr = GetSaveTransport( provider )
                           .Authorization( provider->user, "http://xboxlive.com", &provider->auth ) ) )
         return hr;
+
+    if ( FAILED( hr = flush_deferred_deletes( provider ) ) ) return hr;
 
 list_again:
     if ( FAILED( hr = cloud_request( provider, "GET", "", NULL, NULL, 0, &status, &buffer, &size ) ) ) return hr;
@@ -2341,6 +2366,8 @@ static void destroy_provider( struct XGameSaveProvider *provider )
         SetEvent( provider->upload_event );
         LeaveCriticalSection( &provider->cs );
         WaitForSingleObject( provider->upload_thread, INFINITE );
+        HRESULT deleted = flush_deferred_deletes( provider );
+        if ( FAILED( deleted ) ) WARN( "pending cloud deletion retained, hr %#lx.\n", deleted );
         enumerate_local( provider, flush_dirty_upload, NULL );
         CloseHandle( provider->upload_thread );
         CloseHandle( provider->upload_event );
@@ -2520,6 +2547,36 @@ static HRESULT delete_container( struct XGameSaveProvider *provider, const char 
     free_state( &expected );
     if ( FAILED( hr ) ) WARN( "cloud delete failed, hr %#lx.\n", hr );
     return hr;
+}
+
+HRESULT nexus::DeferGameSaveContainerDelete( XGameSaveProviderHandle provider, const char *name )
+{
+    if ( !provider || !name || !*name || !deferred_deletes_enabled( provider ) ) return E_INVALIDARG;
+    save_cs_lock local( &provider->cs ); save_root_lock root( provider );
+    if ( FAILED( root.status ) ) return root.status;
+    container_state state{};
+    HRESULT hr = load_state( provider, name, &state );
+    free_state( &state );
+    if ( FAILED( hr ) && hr != HRESULT_FROM_WIN32( ERROR_FILE_NOT_FOUND ) &&
+         hr != HRESULT_FROM_WIN32( ERROR_PATH_NOT_FOUND ) ) return hr;
+    if ( FAILED( hr = commit_deferred_delete( provider, name ) ) ) return hr;
+    cancel_pending_upload( provider, name );
+    if ( !provider->cloud || !provider->upload_event ) return S_OK;
+
+    save_upload **tail = &provider->uploads;
+    for ( ; *tail; tail = &( *tail )->next )
+        if ( ( *tail )->deleting && !strcmp( ( *tail )->state.name, name ) ) return S_OK;
+    auto item = static_cast<save_upload *>( calloc( 1, sizeof( save_upload ) ) );
+    if ( !item || !( item->state.name = strdup( name ) ) )
+    {
+        free( item );
+        WARN( "delete queue allocation failed; deletion retained for retry.\n" );
+        return S_OK;
+    }
+    item->deleting = TRUE;
+    *tail = item;
+    SetEvent( provider->upload_event );
+    return S_OK;
 }
 
 struct info_context

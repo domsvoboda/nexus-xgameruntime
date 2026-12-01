@@ -251,7 +251,7 @@ test('save commit recovery retains dirty revisions and tests cold relaunch confl
     assert.match(fixture,/#include "gamesave-transfer.cpp"/);
     for(const label of ['commit-release-error-visible','commit-relaunch-can-sync','commit-real-conflict-preserved','commit-real-conflict-no-write','newer-local-not-acknowledged','acknowledged-remote-base-durable','newer-local-relaunch-upload'])
         assert.ok(fixture.includes('"'+label+'"'),label);
-    assert.match(read('tests/CMakeLists.txt'),/foreach\(probe sync transfer commit atomic index fencing lifecycle\)/);
+    assert.match(read('tests/CMakeLists.txt'),/foreach\(probe sync transfer commit atomic index fencing lifecycle deferred-delete\)/);
     assert.match(read('scripts/test-component.mjs'),/\['nexus_gamesave-commit', 183\]/);
     for(const label of ['read-error-sync-reported','read-error-update-reported','read-error-original-revision',
         'delete-failure-reported','delete-failure-index-unchanged','delete-retry-index'])
@@ -563,7 +563,7 @@ test('remote save fencing requires synthetic ABA, crash and concurrent local-wri
 
 
 test('persistent save sessions keep one worker per key and verify warm baselines',()=>{
-    assert.match(read('tests/CMakeLists.txt'),/foreach\(probe sync transfer commit atomic index fencing lifecycle\)/);
+    assert.match(read('tests/CMakeLists.txt'),/foreach\(probe sync transfer commit atomic index fencing lifecycle deferred-delete\)/);
     assert.match(read('scripts/test-component.mjs'),/\['nexus_gamesave-lifecycle', 179\]/);
     assert.match(read('src/System/XGameSave.cpp'),/save_version_guard version\( provider, name, &expected, exists \)/);
     const fixture=read('tests/Nexus/gamesave-lifecycle.cpp');
