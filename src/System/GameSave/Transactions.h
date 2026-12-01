@@ -130,7 +130,8 @@ static HRESULT save_listing_complete( const char *response, UINT32 listed )
  * cloud container is never overwritten merely because our local baseline is
  * missing. A mismatch keeps the local dirty revision and defers to
  * the existing cold reconciliation/conflict flow on a later cold start. */
-static HRESULT save_verify_remote_baseline( struct XGameSaveProvider *provider, const container_state *state )
+static HRESULT save_verify_remote_baseline( struct XGameSaveProvider *provider, const container_state *state,
+                                            bool deleting = false )
 {
     BYTE *buffer = NULL;
     SIZE_T size = 0;
@@ -185,7 +186,8 @@ static HRESULT save_verify_remote_baseline( struct XGameSaveProvider *provider, 
         if ( SUCCEEDED( hr ) ) hr = save_listing_complete( ( char * )buffer, listed );
         if ( SUCCEEDED( hr ) )
         {
-            if ( state->remote[0] )
+            if ( deleting && !found ) hr = S_FALSE;
+            else if ( state->remote[0] )
             {
                 if ( found != 1 || !match_time || strcmp( match_time, state->remote ) )
                     hr = E_GS_CONTAINER_NOT_IN_SYNC;

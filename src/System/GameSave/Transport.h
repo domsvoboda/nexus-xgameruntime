@@ -21,6 +21,7 @@ public:
     virtual HRESULT ReadAtomBounded( XUserHandle, const char *, const char *, const char *, SIZE_T, SRWLOCK *,
                                      DWORD *, BYTE **, SIZE_T * ) { return E_NOTIMPL; }
     virtual bool SupportsDeferredDeletes() const { return false; }
+    virtual HRESULT ValidateAccount( XUserHandle user );
     virtual void CloseUser( XUserHandle user ) = 0;
     virtual bool CanResolveConflicts() const { return false; }
     virtual SaveConflictChoice ResolveConflict( const WCHAR *details ) { return SaveConflictChoice::Cancel; }

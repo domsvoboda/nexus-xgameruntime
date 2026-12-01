@@ -101,7 +101,7 @@ public:
         return http_request_cancellable( method, url, body, headers, accept, response, responseSize, cancel );
     }
     HRESULT SessionHttp( const WCHAR *method, const WCHAR *url, char *body, const WCHAR *headers,
-                         DWORD *status, BYTE **response, SIZE_T *size, const std::atomic<bool> &cancel ) override
+                         DWORD *status, BYTE **response, SIZE_T *size, const std::atomic<bool> &cancel ) override try
     {
         *response = nullptr; *size = 0; *status = 0;
         if ( cancel ) return E_ABORT;
@@ -111,6 +111,8 @@ public:
         if ( cancel ) { free( *response ); *response = nullptr; *size = 0; return E_ABORT; }
         return hr;
     }
+    catch ( const std::bad_alloc & ) { return E_OUTOFMEMORY; }
+    catch ( ... ) { return E_FAIL; }
     HRESULT HttpRaw( const WCHAR *method, const WCHAR *url, const WCHAR *headers, const void *body, DWORD bodySize,
                      DWORD *status, BYTE **response, SIZE_T *responseSize ) override
     {

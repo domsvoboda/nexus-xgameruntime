@@ -713,41 +713,43 @@ HRESULT AuthSession::LoadEndpoints( const BYTE *buffer, SIZE_T size )
             }
             ( *( policyCursor + i ) ).maxBodyBytes = ( UINT32 )jsonNumber;
 
-            // Unknown fields may change signed-header selection or canonicalization.
-            // Support the observed ES256/XBL v1 policy, without ignoring unknown fields.
-            using PolicyFields = ABI::Windows::Foundation::Collections::IMap<HSTRING, IJsonValue *>;
-            PolicyFields *fields = nullptr;
-            UINT32 fieldCount = 0;
-            hr = tmpObject->QueryInterface( __uuidof( PolicyFields ), reinterpret_cast<void **>( &fields ) );
-            if ( FAILED( hr ) ) goto cleanup;
-            hr = fields->get_Size( &fieldCount );
-            fields->Release();
-            if ( FAILED( hr ) ) goto cleanup;
-            UINT32 knownFields = 2;
-            bool supported = true;
-            const WCHAR *names[] = { L"SupportedAlgorithms", L"SupportedSignatureTypes" };
-            const WCHAR *expected[] = { L"ES256", L"XBL" };
-            for ( unsigned field = 0; field < 2; ++field )
+            ( policyCursor + i )->authorizationOnly = false;
+            if ( selectedAccount )
             {
-                IJsonArray *values = nullptr;
-                HSTRING value = nullptr;
-                UINT32 count = 0;
-                hr = get_json_array( tmpObject, names[field], &values );
-                if ( hr == WEB_E_JSON_VALUE_NOT_FOUND ) continue;
-                ++knownFields;
-                if ( FAILED( hr ) ) { supported = false; continue; }
-                IVector_IJsonValue *list = nullptr;
-                hr = values->QueryInterface( __uuidof( IVector_IJsonValue ), reinterpret_cast<void **>( &list ) );
-                if ( SUCCEEDED( hr ) ) { hr = list->get_Size( &count ); list->Release(); }
-                if ( SUCCEEDED( hr ) && count == 1 ) hr = values->GetStringAt( 0, &value );
-                if ( FAILED( hr ) || count != 1 || !value ||
-                     wcscmp( WindowsGetStringRawBuffer( value, nullptr ), expected[field] ) ) supported = false;
-                WindowsDeleteString( value ); values->Release();
+                // Unknown fields may change signed-header selection or canonicalization.
+                // Support the observed ES256/XBL v1 policy, without ignoring unknown fields.
+                using PolicyFields = ABI::Windows::Foundation::Collections::IMap<HSTRING, IJsonValue *>;
+                PolicyFields *fields = nullptr;
+                UINT32 fieldCount = 0;
+                hr = tmpObject->QueryInterface( __uuidof( PolicyFields ), reinterpret_cast<void **>( &fields ) );
+                if ( FAILED( hr ) ) goto cleanup;
+                hr = fields->get_Size( &fieldCount );
+                fields->Release();
+                if ( FAILED( hr ) ) goto cleanup;
+                UINT32 knownFields = 2;
+                bool supported = true;
+                const WCHAR *names[] = { L"SupportedAlgorithms", L"SupportedSignatureTypes" };
+                const WCHAR *expected[] = { L"ES256", L"XBL" };
+                for ( unsigned field = 0; field < 2; ++field )
+                {
+                    IJsonArray *values = nullptr;
+                    HSTRING value = nullptr;
+                    UINT32 count = 0;
+                    hr = get_json_array( tmpObject, names[field], &values );
+                    if ( hr == WEB_E_JSON_VALUE_NOT_FOUND ) continue;
+                    ++knownFields;
+                    if ( FAILED( hr ) ) { supported = false; continue; }
+                    IVector_IJsonValue *list = nullptr;
+                    hr = values->QueryInterface( __uuidof( IVector_IJsonValue ), reinterpret_cast<void **>( &list ) );
+                    if ( SUCCEEDED( hr ) ) { hr = list->get_Size( &count ); list->Release(); }
+                    if ( SUCCEEDED( hr ) && count == 1 ) hr = values->GetStringAt( 0, &value );
+                    if ( FAILED( hr ) || count != 1 || !value ||
+                         wcscmp( WindowsGetStringRawBuffer( value, nullptr ), expected[field] ) ) supported = false;
+                    WindowsDeleteString( value ); values->Release();
+                }
+                ( *( policyCursor + i ) ).authorizationOnly = supported && fieldCount == knownFields;
+                hr = S_OK;
             }
-            ( *( policyCursor + i ) ).authorizationOnly = supported && fieldCount == knownFields;
-            hr = S_OK;
-
-
 
             ( tmpObject )->Release();
             tmpObject = NULL;
@@ -1215,10 +1217,12 @@ HRESULT WINAPI AuthSession::GetEndpointInfo( const char *url, struct endpoint *i
         }
         if ( impl->endpoints[i].wildcard )
         {
-            if ( match_wildcard( host, hostLen, uc.lpszHostName, uc.dwHostNameLength ) )
+            if ( !match_wildcard( host, hostLen, uc.lpszHostName, uc.dwHostNameLength ) ) continue;
+            if ( !match ) match = &impl->endpoints[i];
+            else if ( selectedAccount )
             {
-                // A title may allow all hosts with an unsigned "*" entry.
-                // Prefer the more specific inherited Xbox service policy.
+                // In legacy sessions prefer a specific Xbox service over a
+                // title's catch-all unsigned endpoint. GDK keeps first match.
                 auto specificity = []( HSTRING pattern ) {
                     UINT32 length = 0, score = 0;
                     const auto text = WindowsGetStringRawBuffer( pattern, &length );
@@ -1226,9 +1230,8 @@ HRESULT WINAPI AuthSession::GetEndpointInfo( const char *url, struct endpoint *i
                     return score;
                 };
                 const auto candidate = specificity( impl->endpoints[i].host );
-                const auto previous = match ? specificity( match->host ) : 0;
-                if ( !match || candidate > previous ||
-                     ( candidate == previous && pathLen > WindowsGetStringLen( match->path ) ) )
+                const auto previous = specificity( match->host );
+                if ( candidate > previous || ( candidate == previous && pathLen > WindowsGetStringLen( match->path ) ) )
                     match = &impl->endpoints[i];
             }
             continue;

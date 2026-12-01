@@ -2392,6 +2392,23 @@ TEST( NexusEndpointWildcards, EmptyAndRepeatedStarsStayBounded )
     LoadEndpointsInto( user.get(), WildcardEndpoints( "***.wild.example.invalid" ) );
     EXPECT_EQ( EndpointAudience( user.get(), "https://a.wild.example.invalid/" ), WildcardAudience );
 }
+TEST( NexusEndpointWildcards, MostSpecificWildcardIsOnlyPreferredForLegacySessions )
+{
+    Apartment apartment;
+    SyntheticTransport transport;
+    auto user = CreateUser( transport );
+    const std::string metadata =
+        R"({"EndPoints":[{"Protocol":"https","Host":"*","HostType":"wildcard","RelyingParty":"https://default.example.invalid/","TokenType":"JWT"},)"
+        R"({"Protocol":"https","Host":"*.wild.example.invalid","HostType":"wildcard","RelyingParty":"https://wild.example.invalid/","TokenType":"JWT"}]})";
+    ASSERT_EQ( user->LoadEndpoints( reinterpret_cast<const BYTE *>( metadata.data() ), metadata.size() ), S_OK );
+    ASSERT_EQ( user->endpointsLen, 2u );
+    user->initResult = S_OK;
+    user->initDone = TRUE;
+    EXPECT_EQ( EndpointAudience( user.get(), "https://a.wild.example.invalid/" ), "https://default.example.invalid/" );
+    user->selectedAccount = true;
+    EXPECT_EQ( EndpointAudience( user.get(), "https://a.wild.example.invalid/" ), WildcardAudience );
+}
+
 TEST( NexusEndpointWildcards, ExactHostKeepsPrecedenceAndAudience )
 {
     Apartment apartment;
@@ -2914,7 +2931,7 @@ class BrokerWireTransport : public SyntheticTransport
 {
 public:
     std::string malformed, error;
-    bool cancelAfter = false;
+    bool cancelAfter = false, failAllocation = false;
     bool clientCapability = false;
     bool userOnlyCapability = false, omitUserOnlyMode = false;
     std::string resolvedClient = "fixture-client";
@@ -2927,6 +2944,7 @@ public:
         *response = nullptr; *responseSize = 0; ++calls;
         EXPECT_EQ( type, 11 );
         if ( cancel ) return E_ABORT;
+        if ( failAllocation ) throw std::bad_alloc();
         if ( FAILED( transportStatus ) ) return transportStatus;
         nexus::XmlNode request;
         EXPECT_EQ( nexus::ParseXml( std::string_view( body, size ), request ), S_OK );
@@ -3077,6 +3095,14 @@ TEST( NexusSessionBrokerWire, RejectsAmbiguousRepliesAndPreservesTypedAndTranspo
     EXPECT_EQ( nexus::auth::wire::Validate( transport, request, cancel ), transport.transportStatus );
     transport.transportStatus = S_OK; transport.cancelAfter = true;
     EXPECT_EQ( nexus::auth::wire::Validate( transport, request, cancel ), E_ABORT );
+
+    cancel = false;
+    transport.failAllocation = true;
+    nexus::auth::Binding binding;
+    nexus::auth::Tickets tickets;
+    EXPECT_EQ( nexus::auth::wire::Resolve( transport, request, binding, cancel ), E_OUTOFMEMORY );
+    EXPECT_EQ( nexus::auth::wire::TicketsFor( transport, request, tickets, cancel ), E_OUTOFMEMORY );
+    EXPECT_EQ( nexus::auth::wire::Validate( transport, request, cancel ), E_OUTOFMEMORY );
 }
 TEST( NexusAuthSession, MsaBrokerBindingUsesIssuedXboxClaimsAndLeavesUnavailableMetadataEmpty )
 {
@@ -3092,7 +3118,7 @@ TEST( NexusAuthSession, MsaBrokerBindingUsesIssuedXboxClaimsAndLeavesUnavailable
 TEST( NexusAuthSession, UserOnlyAuthenticatesWithoutSisuTitleTokenOrTitleEndpoints )
 {
     Apartment apartment; SessionTransport transport; transport.userOnly = true; transport.msaBinding = true;
-    auto context = SessionContext(); context.client_id = "";
+    auto context = SessionContext(); context.client_id = nullptr;
     NexusAuthSession *session = nullptr;
     auto api = SessionApi();
     ASSERT_EQ( OpenAuthSessionMode(&context, transport, &session, true), S_OK );
@@ -3196,7 +3222,7 @@ TEST( NexusAuthSession, RestoresUserOnlyCredentialsForIndependentSaveSession )
     ASSERT_EQ(result->outcome, NexusAuthSuccess); api.free_result(result);
     AuthSession borrower(transport); context.account_handle = "fixture-account-2";
     ASSERT_EQ(InitializeBorrower(borrower, context), S_OK);
-    ASSERT_EQ(RestoreUserOnlySession(borrower), S_OK);
+    ASSERT_EQ(RestoreUserOnlySession(borrower, transport.account), S_OK);
     EXPECT_EQ(transport.ticketCalls, 1u); EXPECT_EQ(transport.userAuthCalls, 1u);
     EXPECT_EQ(borrower.ticketRequest.account, "fixture-account-2");
     EXPECT_EQ(borrower.ticketRequest.ticketGeneration, 0u);
@@ -3214,7 +3240,7 @@ TEST( NexusAuthSession, RestoresUserOnlyCredentialsForIndependentSaveSession )
     api.cancel(raw);
     AuthSession afterCancel(transport);
     ASSERT_EQ(InitializeBorrower(afterCancel, context), S_OK);
-    EXPECT_EQ(RestoreUserOnlySession(afterCancel), S_FALSE);
+    EXPECT_EQ(RestoreUserOnlySession(afterCancel, transport.account), S_FALSE);
     EXPECT_EQ(afterCancel.userToken, nullptr);
     EXPECT_EQ(borrower.ValidateBinding(), S_OK); EXPECT_FALSE(borrower.cancelled);
     ASSERT_EQ(borrower.GetAuthorization(L"https://service.example.invalid/", &authorization), S_OK);
@@ -3232,7 +3258,7 @@ TEST( NexusAuthSession, SharedUserOnlyStateRequiresCurrentMatchingContextAndLife
     NexusAuthResultV1 *result = nullptr;
     ASSERT_EQ(api.request(raw, &request, &result), S_OK); ASSERT_NE(result, nullptr);
     ASSERT_EQ(result->outcome, NexusAuthSuccess); api.free_result(result);
-    for (unsigned variant = 0; variant < 4; ++variant)
+    for (unsigned variant = 0; variant < 5; ++variant)
     {
         AuthSession borrower(transport); auto changed = context;
         if (variant == 0) ++changed.title_id;
@@ -3240,9 +3266,10 @@ TEST( NexusAuthSession, SharedUserOnlyStateRequiresCurrentMatchingContextAndLife
         ASSERT_EQ(InitializeBorrower(borrower, changed), S_OK);
         if (variant == 2) transport.clockOffset = 7200ull * 10000000;
         if (variant == 3) ++transport.generation;
-        EXPECT_EQ(RestoreUserOnlySession(borrower), S_FALSE) << variant;
+        EXPECT_EQ(RestoreUserOnlySession(borrower, variant == 4 ? "different-fixture-account" : transport.account), S_FALSE) << variant;
         EXPECT_EQ(borrower.userToken, nullptr); EXPECT_EQ(borrower.xuid, 0u);
         transport.clockOffset = 0;
+        if (variant == 3) --transport.generation;
     }
     EXPECT_EQ(transport.ticketCalls, 1u); EXPECT_EQ(transport.userAuthCalls, 1u);
 }
