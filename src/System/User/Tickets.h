@@ -1,9 +1,38 @@
 // SPDX-License-Identifier: LGPL-2.1-or-later
 #pragma once
-static HRESULT get_rps_tickets( XUser *owner, BOOLEAN allowUi, char **userTicket, char **deviceTicket,
+static HRESULT get_rps_tickets( AuthSession *owner, BOOLEAN allowUi, char **userTicket, char **deviceTicket,
                                 char xbox_msa_id[17], char store_msa_id[17],
                                 const std::atomic<bool> *cancel = nullptr )
 {
+    if ( owner->selectedAccount )
+    {
+        auto hr = owner->transport.SessionTickets( owner->ticketRequest, owner->tickets,
+                                                   cancel ? *cancel : owner->cancelled );
+        if ( FAILED( hr ) ) return hr;
+        owner->ticketRequest.ticketGeneration = owner->tickets.ticketGeneration;
+        hr = owner->ValidateBinding();
+        if ( FAILED( hr ) ) return hr;
+        const auto &t = owner->tickets;
+        if ( t.user.empty() || t.device.empty() || t.accountId.empty() || t.accountId.size() >= 128 ||
+             t.generation != owner->ticketRequest.generation || t.userOnly != owner->ticketRequest.userOnly ||
+             ( t.bindingVersion == 1 && ( !t.xuid || t.environment != "prod" || t.sandbox != "RETAIL" ) ) ||
+             ( t.bindingVersion == 2 && ( t.xuid || !t.environment.empty() || !t.sandbox.empty() || !t.ticketGeneration ) ) ||
+             ( t.bindingVersion != 1 && t.bindingVersion != 2 ) ||
+             t.expires <= owner->transport.SessionTime() + 600000000ull ) return E_ACCESSDENIED;
+        auto safe = []( const std::string &value ) {
+            return std::all_of( value.begin(), value.end(), []( unsigned char c ) {
+                return c >= 0x21 && c < 0x7f && c != '"' && c != 0x5c;
+            } );
+        };
+        if ( !safe( t.user ) || !safe( t.device ) ) return E_INVALIDARG;
+        *userTicket = strdup( t.user.c_str() );
+        *deviceTicket = strdup( t.device.c_str() );
+        if ( !*userTicket || !*deviceTicket )
+        { free( *userTicket ); free( *deviceTicket ); *userTicket = *deviceTicket = nullptr; return E_OUTOFMEMORY; }
+        owner->ClearTicketSecrets();
+        xbox_msa_id[0] = store_msa_id[0] = 0;
+        return S_OK;
+    }
     /* The xodus platform's own MSA client id (the hosting app the service
      * signs the account in with). Titles without an MSAAppId in
      * MicrosoftGame.config (Deep Rock Galactic, RequiresXboxLive=false)
@@ -23,14 +52,14 @@ static HRESULT get_rps_tickets( XUser *owner, BOOLEAN allowUi, char **userTicket
      * title client id. Keep the declared full-trust scope and all real server
      * authentication results. This does not grant a title token or ownership.
      * An incomplete newer/unknown full-trust configuration still fails. */
-    if ( !GetMsaAppId() && GetFullTrust() && !GetLegacyFullTrust() ) return E_GAME_MISSING_GAME_CONFIG;
+    if ( !owner->MsaAppId() && owner->FullTrust() && !owner->LegacyFullTrust() ) return E_GAME_MISSING_GAME_CONFIG;
 
     if ( !( doc = xmlNewDoc( BAD_CAST "1.0" ) ) ) return E_OUTOFMEMORY;
     root = xmlNewNode( NULL, BAD_CAST "MSATokenRequest" );
     xmlDocSetRootElement( doc, root );
-    xmlNewTextChild( root, NULL, BAD_CAST "ClientId", BAD_CAST( GetMsaAppId() ? GetMsaAppId() : platform_client_id ) );
+    xmlNewTextChild( root, NULL, BAD_CAST "ClientId", BAD_CAST( owner->MsaAppId() ? owner->MsaAppId() : platform_client_id ) );
     xmlNewTextChild( root, NULL, BAD_CAST "AllowUi", BAD_CAST( allowUi ? "true" : "false" ) );
-    xmlNewTextChild( root, NULL, BAD_CAST "MSAFullTrust", BAD_CAST( GetFullTrust() ? "true" : "false" ) );
+    xmlNewTextChild( root, NULL, BAD_CAST "MSAFullTrust", BAD_CAST( owner->FullTrust() ? "true" : "false" ) );
     xmlDocDumpMemory( doc, &body, &bodySize );
     xmlFreeDoc( doc );
     if ( !body ) return E_OUTOFMEMORY;
@@ -94,7 +123,7 @@ static HRESULT get_rps_tickets( XUser *owner, BOOLEAN allowUi, char **userTicket
 // its unpublished outputs and is always drained before its owner can unwind.
 class SilentUserTickets
 {
-    XUser *owner;
+    AuthSession *owner;
     HANDLE thread = nullptr;
     std::atomic<bool> cancelled{ false };
     HRESULT result = E_PENDING;
@@ -112,7 +141,7 @@ class SilentUserTickets
         return 0;
     }
 public:
-    explicit SilentUserTickets( XUser *owner ) : owner( owner ) {}
+    explicit SilentUserTickets( AuthSession *owner ) : owner( owner ) {}
     SilentUserTickets( const SilentUserTickets & ) = delete;
     SilentUserTickets &operator=( const SilentUserTickets & ) = delete;
     ~SilentUserTickets()

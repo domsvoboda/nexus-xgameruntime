@@ -3,6 +3,7 @@
 #include "../../private.h"
 #include <atomic>
 #include <cstdlib>
+#include "SessionBroker.h"
 
 // An internal protocol dependency, not an exported runtime hook. The default
 // implementation always uses the actual local backend and Microsoft transport.
@@ -55,6 +56,22 @@ public:
         return CreateThread( nullptr, 0, work, context, 0, nullptr );
     }
 
+    virtual UINT64 SessionTime() noexcept
+    {
+        FILETIME now{}; GetSystemTimeAsFileTime( &now );
+        return ( UINT64( now.dwHighDateTime ) << 32 ) | now.dwLowDateTime;
+    }
+    virtual HRESULT SessionHttp( const WCHAR *, const WCHAR *, char *, const WCHAR *,
+                                 DWORD *, BYTE **, SIZE_T *, const std::atomic<bool> & ) { return E_NOTIMPL; }
+
+    // Selected-account v1 contract. Message 3 cannot establish these guarantees.
+    virtual HRESULT SessionTickets( const nexus::auth::TicketRequest &, nexus::auth::Tickets &,
+                                    const std::atomic<bool> & ) { return E_NOTIMPL; }
+    virtual HRESULT ValidateSession( const nexus::auth::TicketRequest &, const std::atomic<bool> & )
+    { return E_NOTIMPL; }
+
+    virtual HRESULT ResolveSession( const nexus::auth::TicketRequest &, nexus::auth::Binding &, const std::atomic<bool> & )
+    { return E_NOTIMPL; }
 };
 
 UserTransport &GetUserTransport() noexcept;

@@ -159,7 +159,7 @@ if(NEXUS_MIGRATION_PROBES)
     endforeach()
 endif()
 
-foreach(probe sync transfer commit atomic index fencing lifecycle deferred-delete)
+foreach(probe sync transfer commit atomic index fencing lifecycle deferred-delete legacy-changes)
     add_executable(nexus_gamesave-${probe} Nexus/gamesave-${probe}.cpp)
     target_link_libraries(nexus_gamesave-${probe} PRIVATE xgameruntime-impl)
     target_compile_features(nexus_gamesave-${probe} PRIVATE cxx_std_23)
@@ -382,3 +382,6 @@ target_link_libraries(nexus_http-reuse PRIVATE xgameruntime-common winhttp crypt
 target_compile_features(nexus_http-reuse PRIVATE cxx_std_23)
 target_link_options(nexus_http-reuse PRIVATE -static -static-libgcc -static-libstdc++)
 set_target_properties(nexus_http-reuse PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+
+add_executable(nexus_auth-session-abi Nexus/auth-session-abi.c)
+set_target_properties(nexus_auth-session-abi PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")

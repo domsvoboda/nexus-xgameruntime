@@ -447,6 +447,7 @@ static HRESULT files_cloud_download( struct XGameSaveProvider *provider, const c
     staging.files = TRUE; staging.transport = provider->transport; staging.user = provider->user;
     staging.auth = staging_auth.value;
     strcpy( staging.base, provider->base );
+    strcpy( staging.package_family, provider->package_family );
     char saved[FILES_PATH], incoming[FILES_PATH], target[FILES_PATH], backup[FILES_PATH];
     WCHAR fromW[FILES_PATH], targetW[FILES_PATH], backupW[FILES_PATH];
     struct container_state state;

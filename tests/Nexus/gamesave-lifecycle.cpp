@@ -516,7 +516,7 @@ static void configured_initializer_uses_cloud()
     user->initResult = S_OK;
     XGameSaveProviderHandle first = NULL, second = NULL;
     CHECK( "lifecycle-configured-has-package", GetSavePackageFamilyName() != NULL );
-    HRESULT hr = initialize_provider( user, "661-fixture", &first, &transport );
+    HRESULT hr = initialize_provider( user, "661-fixture", &first, nullptr, &transport );
     CHECK( "lifecycle-configured-initializes", hr == S_OK && first );
     if ( FAILED( hr ) || !first ) ExitProcess( 2 );
     CHECK( "lifecycle-configured-cloud-worker", first->cloud && first->managed_auto && first->upload_thread );
@@ -524,7 +524,7 @@ static void configured_initializer_uses_cloud()
     read_progress( first, "cloud-at-start", FALSE );
     const unsigned calls = remote.calls;
     close_provider( first );
-    hr = initialize_provider( user, "661-fixture", &second, &transport );
+    hr = initialize_provider( user, "661-fixture", &second, nullptr, &transport );
     CHECK( "lifecycle-configured-reopen-reuses", hr == S_OK && second == first );
     CHECK( "lifecycle-configured-reopen-no-http", remote.calls == calls );
     if ( FAILED( hr ) || !second ) ExitProcess( 2 );

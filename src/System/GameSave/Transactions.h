@@ -234,6 +234,7 @@ static HRESULT cloud_download( struct XGameSaveProvider *provider, const char *n
     if ( provider->auth && !incoming.auth ) { hr = E_OUTOFMEMORY; goto done; }
     incoming.files = provider->files;
     strcpy( incoming.base, provider->base );
+    strcpy( incoming.package_family, provider->package_family );
     hr = cloud_download_into( &incoming, name, display, remote_time );
     if ( FAILED( hr ) ) goto done;
     if ( !container_dir( &incoming, name, source, sizeof( source ) ) || !save_wide_path( source, source_wide ) )

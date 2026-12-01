@@ -167,6 +167,8 @@ static HRESULT resolve_cloud_conflict( XGameSaveProvider *provider, container_st
         return E_OUTOFMEMORY;
     }
     strcpy( cloud.base, provider->base ); strcpy( current.base, provider->base );
+    strcpy( cloud.package_family, provider->package_family );
+    strcpy( current.package_family, provider->package_family );
 
     {
     save_cs_lock local_lock( &provider->cs ); save_root_lock root_lock( provider );
