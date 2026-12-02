@@ -2,12 +2,12 @@
 #include <windows.h>
 #include <winstring.h>
 #include "../System/Ui/Popups.h"
-HRESULT nexus_store_get_activation_factory(HSTRING name, void **out);
+HRESULT nexus_store_get_all_activation_factories(HSTRING name, void **out);
 extern "C" HRESULT WINAPI DllGetActivationFactory(HSTRING name, void **out)
 {
     if (!out) return E_POINTER;
     *out = nullptr;
-    HRESULT hr = nexus_store_get_activation_factory(name, out);
+    HRESULT hr = nexus_store_get_all_activation_factories(name, out);
     if (hr != CLASS_E_CLASSNOTAVAILABLE) return hr;
     return nexus_popup_get_activation_factory(name, out);
 }
