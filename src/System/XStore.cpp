@@ -24,6 +24,7 @@
 #include "XStore.h"
 #include "XPackage.h"
 #include "../Runtime/Configuration.h"
+#include "../Runtime/LegacyStoreIdentity.h"
 #include "../Runtime/DlcDiagnostics.h"
 #include "Store/Bridge.h"
 #include <mutex>
@@ -873,7 +874,8 @@ static std::once_flag storeConfigurationOnce;
 static const char *GetStoreProductId()
 {
     const auto config = nexus::GetGameConfiguration();
-    if ( !config || config->storeId.empty() ) return nullptr;
+    if ( !config ) return legacy_store_product_id();
+    if ( config->storeId.empty() ) return nullptr;
     std::call_once( storeConfigurationOnce,
                     [config]
                     {

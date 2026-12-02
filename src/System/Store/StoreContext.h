@@ -124,6 +124,9 @@ struct IStoreContextStatics_ : IInspectable
     virtual HRESULT STDMETHODCALLTYPE GetForUser( IInspectable *user, IStoreContext_ **context ) = 0;
 };
 
+#include "StoreContextEvents.h"
+static void notify_verified_game_license( const XStoreGameLicense &license );
+
 /* ---- the verified license ---- */
 
 /* Use the existing verified receipt path for every operation. A denial or an
@@ -290,6 +293,7 @@ class AppLicenseOperation final : public IAsyncOperation_StoreAppLicense, public
         notify = operation->handler;
         if ( notify ) notify->AddRef();
         ReleaseSRWLockExclusive( &operation->lock );
+        if ( SUCCEEDED( hr ) ) notify_verified_game_license( license );
         if ( notify )
         {
             notify->Invoke( operation, terminal );
@@ -465,7 +469,10 @@ public:
 
 class StoreContext final : public IStoreContext_
 {
+    LicenseEvents<OfflineLicenseHandler, offline_handler_iid> license_events;
+
 public:
+    void notify_license( const XStoreGameLicense &license ) { license_events.notify( license, this, nullptr ); }
     HRESULT STDMETHODCALLTYPE QueryInterface( REFIID iid, void **out ) override
     {
         if ( !out ) return E_POINTER;
@@ -492,14 +499,14 @@ public:
         *user = nullptr;
         return S_OK;
     }
-    /* No change-event source exists yet. Do not invent a successful subscription. */
-    HRESULT STDMETHODCALLTYPE add_OfflineLicensesChanged( IUnknown *, INT64 *token ) override
+    HRESULT STDMETHODCALLTYPE add_OfflineLicensesChanged( IUnknown *handler, INT64 *token ) override
     {
-        if ( !token ) return E_POINTER;
-        *token = 0;
-        return E_NOTIMPL;
+        return license_events.add( handler, token );
     }
-    HRESULT STDMETHODCALLTYPE remove_OfflineLicensesChanged( INT64 ) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE remove_OfflineLicensesChanged( INT64 token ) override
+    {
+        return license_events.remove( token );
+    }
     HRESULT STDMETHODCALLTYPE GetAppLicenseAsync( IAsyncOperation_StoreAppLicense **operation ) override
     {
         if ( !operation ) return E_POINTER;
@@ -536,6 +543,11 @@ public:
 };
 
 static StoreContext default_context;
+
+static void notify_verified_game_license( const XStoreGameLicense &license )
+{
+    default_context.notify_license( license );
+}
 
 /* Activation factory for Windows.Services.Store.StoreContext: IActivationFactory + statics. */
 class StoreContextFactory final : public IActivationFactory_, public IStoreContextStatics_

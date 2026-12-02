@@ -81,7 +81,7 @@ static HRESULT query_game_license( XStoreGameLicense *out, const std::atomic<boo
 static HRESULT query_addon_licenses(AddonLicenseSnapshot *out)
 {
     *out = {};
-    if (!nexus::GetGameConfiguration() || !GetStoreProductId()) return E_GAME_MISSING_GAME_CONFIG;
+    if (!GetStoreProductId()) return E_GAME_MISSING_GAME_CONFIG;
     XStoreContextHandle store = nullptr;
     XTaskQueueHandle queue = nullptr;
     XStoreProductQueryHandle handle = nullptr;
