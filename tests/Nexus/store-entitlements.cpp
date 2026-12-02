@@ -2995,6 +2995,9 @@ static void test_public_catalog()
             p->skus[0].isInUserCollection && !p->skus[1].isInUserCollection );
         CHECK( "catalog-owned-expiry-bound", snapshot->valid_until == owned.valid_until &&
             p->skus[0].collectionData.endDate == owned_sku.collectionData.endDate && !snapshot->proof_until );
+        owned.proof_until = time( NULL ) + 120;
+        CHECK( "winrt-catalog-ownership-expires-with-receipt", catalog_join_collection( snapshot, &owned, true ) == S_OK &&
+            static_cast<UINT64>(p->skus[0].collectionData.endDate) == owned.proof_until && !snapshot->proof_until );
     }
     if ( snapshot ) entitled_snapshot_release( snapshot ); snapshot = NULL;
     CHECK( "catalog-kind-filter", catalog_parse( ( BYTE * )catalog_fixture, strlen( catalog_fixture ), ids, 1,

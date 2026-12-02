@@ -18,6 +18,8 @@
 #include <algorithm>
 #include "StoreLicenseData.h"
 
+#include "StoreProductIds.h"
+
 namespace nexus_store_context
 {
 
@@ -467,6 +469,10 @@ public:
     }
 };
 
+#include "StoreAsyncOperation.h"
+#include "StoreProductCollection.h"
+#include "StorePackageUpdates.h"
+
 class StoreContext final : public IStoreContext_
 {
     LicenseEvents<OfflineLicenseHandler, offline_handler_iid> license_events;
@@ -526,17 +532,23 @@ public:
     HRESULT STDMETHODCALLTYPE GetCustomerPurchaseIdAsync( HSTRING, HSTRING, IInspectable ** ) override { return E_NOTIMPL; }
     HRESULT STDMETHODCALLTYPE GetCustomerCollectionsIdAsync( HSTRING, HSTRING, IInspectable ** ) override { return E_NOTIMPL; }
     HRESULT STDMETHODCALLTYPE GetStoreProductForCurrentAppAsync( IInspectable ** ) override { return E_NOTIMPL; }
-    HRESULT STDMETHODCALLTYPE GetStoreProductsAsync( IInspectable *, IInspectable *, IInspectable ** ) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE GetStoreProductsAsync( IInspectable *kinds, IInspectable *ids, IInspectable **out ) override
+    {
+        if (!out) return E_POINTER;
+        *out = nullptr;
+        if (!ids) return E_INVALIDARG;
+        return start_collection(kinds, out, ids);
+    }
     HRESULT STDMETHODCALLTYPE GetAssociatedStoreProductsAsync( IInspectable *, IInspectable ** ) override { return E_NOTIMPL; }
     HRESULT STDMETHODCALLTYPE GetAssociatedStoreProductsWithPagingAsync( IInspectable *, UINT32, IInspectable ** ) override { return E_NOTIMPL; }
-    HRESULT STDMETHODCALLTYPE GetUserCollectionAsync( IInspectable *, IInspectable ** ) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE GetUserCollectionAsync( IInspectable *kinds, IInspectable **out ) override { return start_collection(kinds,out); }
     HRESULT STDMETHODCALLTYPE GetUserCollectionWithPagingAsync( IInspectable *, UINT32, IInspectable ** ) override { return E_NOTIMPL; }
     HRESULT STDMETHODCALLTYPE ReportConsumableFulfillmentAsync( HSTRING, UINT32, GUID, IInspectable ** ) override { return E_NOTIMPL; }
     HRESULT STDMETHODCALLTYPE GetConsumableBalanceRemainingAsync( HSTRING, IInspectable ** ) override { return E_NOTIMPL; }
     HRESULT STDMETHODCALLTYPE AcquireStoreLicenseForOptionalPackageAsync( IInspectable *, IInspectable ** ) override { return E_NOTIMPL; }
     HRESULT STDMETHODCALLTYPE RequestPurchaseAsync( HSTRING, IInspectable ** ) override { return E_NOTIMPL; }
     HRESULT STDMETHODCALLTYPE RequestPurchaseWithPurchasePropertiesAsync( HSTRING, IInspectable *, IInspectable ** ) override { return E_NOTIMPL; }
-    HRESULT STDMETHODCALLTYPE GetAppAndOptionalStorePackageUpdatesAsync( IInspectable ** ) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE GetAppAndOptionalStorePackageUpdatesAsync( IInspectable **out ) override { return start_package_updates(out); }
     HRESULT STDMETHODCALLTYPE RequestDownloadStorePackageUpdatesAsync( IInspectable *, IInspectable ** ) override { return E_NOTIMPL; }
     HRESULT STDMETHODCALLTYPE RequestDownloadAndInstallStorePackageUpdatesAsync( IInspectable *, IInspectable ** ) override { return E_NOTIMPL; }
     HRESULT STDMETHODCALLTYPE RequestDownloadAndInstallStorePackagesAsync( IInspectable *, IInspectable ** ) override { return E_NOTIMPL; }
@@ -603,16 +615,21 @@ static StoreContextFactory factory;
 
 } // namespace nexus_store_context
 
-HRESULT nexus_store_get_activation_factory( HSTRING class_id, void **out )
+template<std::size_t size>
+static bool store_runtime_class_matches( HSTRING class_id, const WCHAR (&expected)[size] )
 {
     UINT32 length;
     const WCHAR *name = WindowsGetStringRawBuffer( class_id, &length );
 
+    return name && length == size - 1 && !memcmp( name, expected, length * sizeof(WCHAR) );
+}
+
+HRESULT nexus_store_get_activation_factory( HSTRING class_id, void **out )
+{
     if ( !out ) return E_POINTER;
     *out = nullptr;
-    static const WCHAR supported[] = L"Windows.Services.Store.StoreContext";
-    if ( !name || length != ARRAY_SIZE( supported ) - 1 ||
-         memcmp( name, supported, length * sizeof( WCHAR ) ) ) return CLASS_E_CLASSNOTAVAILABLE;
+    if ( !store_runtime_class_matches( class_id, L"Windows.Services.Store.StoreContext" ) )
+        return CLASS_E_CLASSNOTAVAILABLE;
     *out = static_cast<nexus_store_context::IActivationFactory_ *>( &nexus_store_context::factory );
     return S_OK;
 }

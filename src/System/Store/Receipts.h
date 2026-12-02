@@ -461,7 +461,7 @@ done:
 }
 
 static HRESULT receipt_metadata_parse( struct receipt_license *license, UINT32 kinds, const BYTE *bytes, SIZE_T size,
-                                       xmlNodePtr root, BOOL skip_unlisted_sku = FALSE )
+                                       xmlNodePtr root, BOOL skip_unlisted_skus = FALSE )
 {
     IJsonObject *document = NULL, *product = NULL, *localized = NULL, *entry = NULL, *sku = NULL, *properties = NULL,
                 *product_properties = NULL;
@@ -532,10 +532,10 @@ static HRESULT receipt_metadata_parse( struct receipt_license *license, UINT32 k
     hr = E_UNEXPECTED;
     if ( i == count )
     {
-        /* A public catalog may omit a SKU present in a signed receipt. A
-         * targeted lookup may continue with another SKU, but grants nothing
-         * for this row. A malformed catalog is still an error. */
-        if ( skip_unlisted_sku && valid_sku_list ) hr = S_FALSE;
+        /* The public catalog can omit a SKU that still appears in the signed
+         * receipt. Current-game lookup can consider other owned SKUs, but
+         * the unlisted SKU itself provides no usable license projection. */
+        if ( skip_unlisted_skus && valid_sku_list ) hr = S_FALSE;
         goto done;
     }
     {
@@ -638,7 +638,8 @@ static HRESULT receipt_metadata_fetch( const char *id, const char *market, const
 // the next fetch. Targeted license queries project only their requested product.
 static HRESULT receipt_metadata_rows( struct receipt_license *licenses, UINT32 license_count, UINT32 kinds,
                                       const char *market, const char *language, xmlNodePtr response_root,
-                                      LONG *canceled, ULONGLONG deadline, const char *target_product = nullptr )
+                                      LONG *canceled, ULONGLONG deadline, BOOL skip_unlisted_skus = FALSE,
+                                      const char *target_product = nullptr )
 {
     BYTE *bytes = nullptr;
     SIZE_T size = 0;
@@ -656,17 +657,19 @@ static HRESULT receipt_metadata_rows( struct receipt_license *licenses, UINT32 l
             if ( SUCCEEDED( hr ) ) memcpy( previous, licenses[i].id, sizeof( previous ) );
         }
         if ( SUCCEEDED( hr ) )
-            hr = receipt_metadata_parse( &licenses[i], kinds, bytes, size, response_root, target_product != nullptr );
+            hr = receipt_metadata_parse( &licenses[i], kinds, bytes, size, response_root,
+                                         skip_unlisted_skus || target_product != nullptr );
         xodus_store_license_note( "store-entitled-metadata", hr );
         if ( FAILED( hr ) ) break;
-        if ( hr == S_FALSE ) hr = S_OK;
+        if ( target_product && hr == S_FALSE ) hr = S_OK;
     }
     free( bytes );
     return hr;
 }
 
 static HRESULT entitled_fetch( const char *request, LONG *canceled, struct entitled_snapshot **out,
-                               BOOL include_collection_data = FALSE, const char *target_product = nullptr )
+                               BOOL include_collection_data = FALSE, BOOL skip_unlisted_skus = FALSE,
+                               const char *target_product = nullptr )
 {
     xmlDocPtr doc = NULL, result = NULL;
     xmlNodePtr root, node, response_root;
@@ -776,7 +779,7 @@ static HRESULT entitled_fetch( const char *request, LONG *canceled, struct entit
     xmlDocSetRootElement( result, response_root );
     xmlNewTextChild( response_root, NULL, BAD_CAST "HResult", BAD_CAST "0" );
     hr = receipt_metadata_rows( licenses, license_count, kinds, market, language, response_root, canceled, deadline,
-                                target_product );
+                                skip_unlisted_skus, target_product );
     if ( FAILED( hr ) ) goto done;
     /* Preview/acquisition still clamp to the selected signed SKU's end date,
      * without letting an unrelated inventory row expire that product. */
@@ -796,7 +799,12 @@ static HRESULT entitled_fetch( const char *request, LONG *canceled, struct entit
         }
         hr = size <= 60000 ? entitled_parse( ( char * )bytes, size, out )
                            : HRESULT_FROM_WIN32( ERROR_INSUFFICIENT_BUFFER );
-        if ( SUCCEEDED( hr ) ) ( *out )->proof_until = proof_until;
+        if ( SUCCEEDED( hr ) )
+        {
+            ( *out )->proof_until = proof_until;
+            ( *out )->receipt_lacks_parent_license = std::none_of( licenses, licenses + license_count,
+                [&]( const receipt_license &license ) { return !strcmp( license.id, ids[0] ); } );
+        }
         xmlFree( bytes );
     }
 done:
@@ -814,5 +822,5 @@ done:
 static HRESULT entitled_fetch_for_product( const char *request, LONG *canceled, struct entitled_snapshot **out,
                                           const char *store_id )
 {
-    return entitled_fetch( request, canceled, out, FALSE, store_id );
+    return entitled_fetch( request, canceled, out, FALSE, FALSE, store_id );
 }
