@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include <gtest/gtest.h>
 #include "../../src/System/User/XUserImpl.h"
+#include "../../src/System/User/PrivateAuth.h"
 #include "../../src/System/User/Presence.h"
 #include "../../src/System/User/OfflineIdentity.h"
 #include "../../src/Runtime/Configuration.h"
@@ -50,7 +51,7 @@ public:
         if ( SUCCEEDED( status ) ) CoUninitialize();
     }
 };
-class SyntheticTransport final : public UserTransport
+class SyntheticTransport : public UserTransport
 {
 public:
     unsigned backendCalls = 0, httpCalls = 0, unexpected = 0;
@@ -190,12 +191,12 @@ public:
             return Reply( Endpoints(), output, length );
         }
         if ( !wcscmp( url, L"https://device.auth.xboxlive.com/device/authenticate" ) && !wcscmp( method, L"POST" ) )
-            return Reply( R"({"Token":"synthetic-device-token"})", output, length );
+            return Reply( R"({"Token":"synthetic-device-token","NotAfter":"2099-01-01T00:00:00Z"})", output, length );
         if ( !wcscmp( url, L"https://sisu.xboxlive.com/authorize" ) && !wcscmp( method, L"POST" ) )
         {
             if ( FAILED( measuredSisuFailure ) ) return measuredSisuFailure;
-            std::string response = R"({"UserToken":{"Token":"synthetic-user-token"},)";
-            if ( titleToken ) response += R"("TitleToken":{"Token":")" + titleTokenValue + R"(")" + titleTokenClaim + "},";
+            std::string response = R"({"UserToken":{"Token":"synthetic-user-token","NotAfter":"2099-01-01T00:00:00Z"},)";
+            if ( titleToken ) response += R"("TitleToken":{"NotAfter":"2099-01-01T00:00:00Z","Token":")" + titleTokenValue + R"(")" + titleTokenClaim + "},";
             response += R"("AuthorizationToken":{"Token":"synthetic-authorization","DisplayClaims":{"xui":[{"xid":")" +
                         xid + R"(","gtg":"Synthetic","mgt":"Synthetic","mgs":"","umg":"Synthetic","agg":"Adult"}]}}})";
             return Reply( response, output, length );
@@ -2391,6 +2392,23 @@ TEST( NexusEndpointWildcards, EmptyAndRepeatedStarsStayBounded )
     LoadEndpointsInto( user.get(), WildcardEndpoints( "***.wild.example.invalid" ) );
     EXPECT_EQ( EndpointAudience( user.get(), "https://a.wild.example.invalid/" ), WildcardAudience );
 }
+TEST( NexusEndpointWildcards, MostSpecificWildcardIsOnlyPreferredForLegacySessions )
+{
+    Apartment apartment;
+    SyntheticTransport transport;
+    auto user = CreateUser( transport );
+    const std::string metadata =
+        R"({"EndPoints":[{"Protocol":"https","Host":"*","HostType":"wildcard","RelyingParty":"https://default.example.invalid/","TokenType":"JWT"},)"
+        R"({"Protocol":"https","Host":"*.wild.example.invalid","HostType":"wildcard","RelyingParty":"https://wild.example.invalid/","TokenType":"JWT"}]})";
+    ASSERT_EQ( user->LoadEndpoints( reinterpret_cast<const BYTE *>( metadata.data() ), metadata.size() ), S_OK );
+    ASSERT_EQ( user->endpointsLen, 2u );
+    user->initResult = S_OK;
+    user->initDone = TRUE;
+    EXPECT_EQ( EndpointAudience( user.get(), "https://a.wild.example.invalid/" ), "https://default.example.invalid/" );
+    user->selectedAccount = true;
+    EXPECT_EQ( EndpointAudience( user.get(), "https://a.wild.example.invalid/" ), WildcardAudience );
+}
+
 TEST( NexusEndpointWildcards, ExactHostKeepsPrecedenceAndAudience )
 {
     Apartment apartment;
@@ -2405,6 +2423,960 @@ TEST( NexusEndpointWildcards, ExactHostKeepsPrecedenceAndAudience )
     user->initDone = TRUE;
     EXPECT_EQ( EndpointAudience( user.get(), "https://exact.wild.example.invalid/" ), "https://exact.example.invalid/" );
     EXPECT_EQ( EndpointAudience( user.get(), "https://other.wild.example.invalid/" ), WildcardAudience );
+
+}
+
+// Selected-account session boundary. All replies below are synthetic; the
+// production transport must never fall back to these or to message 3.
+#include "../../src/System/User/PrivateAuth.h"
+namespace
+{
+NexusAuthContextV1 SessionContext()
+{
+    return { sizeof( NexusAuthContextV1 ), 1, "https://xsts.auth.xboxlive.com", "fixture-account",
+             "Fixture.Package_123", "fixture-client", 7, 4660, 0 };
+}
+NexusAuthRequestV1 SessionRequest()
+{
+    NexusAuthRequestV1 request{};
+    request.size = sizeof( request ); request.version = 1;
+    request.correlation_id = 123; request.account_generation = 7;
+    request.method = "POST"; request.url = "https://service.example.invalid/api/data?x=1";
+    return request;
+}
+NexusAuthApiV1 SessionApi()
+{
+    NexusAuthApiV1 api{}; api.size = sizeof( api );
+    EXPECT_EQ( NexusAuthGetApi( 1, &api ), S_OK );
+    return api;
+}
+}
+TEST( NexusAuthSession, MissingSelectedAccountBrokerNeverUsesMessageThreeOrTheNetwork )
+{
+    Apartment apartment;
+    SyntheticTransport transport;
+    auto context = SessionContext();
+    NexusAuthSession *session = nullptr;
+    ASSERT_EQ( OpenAuthSession( &context, transport, &session ), S_OK );
+    auto api = SessionApi(); auto request = SessionRequest();
+    NexusAuthResultV1 *result = nullptr;
+    ASSERT_EQ( api.request( session, &request, &result ), S_OK );
+    ASSERT_NE( result, nullptr );
+    EXPECT_EQ( result->outcome, NexusAuthBackendRequired );
+    EXPECT_EQ( result->correlation_id, 123u );
+    EXPECT_EQ( result->token, nullptr );
+    EXPECT_EQ( transport.backendCalls + transport.httpCalls + transport.rawCalls, 0u );
+    api.free_result( result ); api.close( session );
+}
+
+#include "../../src/HttpClient.h"
+#include "../../src/System/User/SessionWire.h"
+namespace
+{
+class SessionTransport : public SyntheticTransport
+{
+public:
+    std::atomic<UINT64> generation{7};
+    unsigned ticketCalls = 0, validations = 0;
+    bool switchedDuringXsts = false, switchDuringSisu = false, refreshObserved = false;
+    bool requireInteraction = false;
+    unsigned switchOnValidation = 0, validationsAfterXsts = 0;
+    bool switchAfterSigning = false;
+    std::function<void()> duringXsts;
+    UINT64 ticketLifetime = 3600ull * 10000000;
+    UINT64 clockOffset = 0;
+    DWORD protocolStatus = 200;
+    UINT64 SessionTime() noexcept override { return UserTransport::SessionTime() + clockOffset; }
+    HRESULT SessionHttp( const WCHAR *method, const WCHAR *url, char *body, const WCHAR *headers,
+                         DWORD *status, BYTE **output, SIZE_T *size, const std::atomic<bool> &cancel ) override
+    {
+        *status = 0;
+        if ( cancel ) return E_ABORT;
+        const WCHAR *accept[] = { L"application/json", nullptr };
+        auto hr = Http( method, url, body, headers, accept, output, size );
+        if ( SUCCEEDED( hr ) ) *status = protocolStatus;
+        return hr;
+    }
+    bool userOnly = false, secondLease = false;
+    unsigned userAuthCalls = 0, sisuCalls = 0, currentCalls = 0;
+    bool msaBinding = false;
+    std::string account = "provider-fixture-account-A";
+    std::string environment = "prod", sandbox = "RETAIL";
+    BCRYPT_ALG_HANDLE algorithm = nullptr;
+    BCRYPT_KEY_HANDLE publicKey = nullptr;
+    SessionTransport() { notAfter = "2099-01-01T00:00:00Z"; }
+    ~SessionTransport()
+    {
+        if ( publicKey ) BCryptDestroyKey( publicKey );
+        if ( algorithm ) BCryptCloseAlgorithmProvider( algorithm, 0 );
+    }
+    HRESULT ValidateSession( const nexus::auth::TicketRequest &request, const std::atomic<bool> &cancel ) override
+    {
+        ++validations;
+        if ( switchOnValidation == validations ) ++generation;
+        if ( switchAfterSigning && rawCalls && ++validationsAfterXsts == 2 ) ++generation;
+        if ( cancel ) return E_ABORT;
+        return request.generation == generation && request.title == 4660 &&
+               request.package == "Fixture.Package_123" && request.userOnly == userOnly &&
+               request.client == ( userOnly ? "" : "fixture-client" ) &&
+               (request.account == "fixture-account" || (secondLease && request.account == "fixture-account-2")) ? S_OK : E_ACCESSDENIED;
+    }
+    HRESULT SessionTickets( const nexus::auth::TicketRequest &request, nexus::auth::Tickets &tickets,
+                            const std::atomic<bool> &cancel ) override
+    {
+        ++ticketCalls;
+        if ( requireInteraction ) return nexus::auth::wire::InteractionRequired;
+        refreshObserved = request.refresh;
+        if ( cancel ) return E_ABORT;
+        tickets = { "synthetic-rps", "synthetic-device-rps", account, environment, sandbox,
+                    std::stoull( xid ), generation.load(),
+                    SessionTime() + ticketLifetime };
+        tickets.userOnly = userOnly;
+        if ( msaBinding ) { tickets.ticketGeneration = 1; tickets.bindingVersion = 2; tickets.xuid = 0; tickets.environment.clear(); tickets.sandbox.clear(); }
+        return S_OK;
+    }
+    HRESULT Http( const WCHAR *method, const WCHAR *url, char *body, const WCHAR *headers,
+                  const WCHAR **accept, BYTE **output, SIZE_T *size ) override
+    {
+        if ( !wcscmp( url, L"https://sisu.xboxlive.com/authorize" ) ) ++sisuCalls;
+        if ( !wcscmp( url, L"https://title.mgt.xboxlive.com/titles/current/endpoints" ) ) ++currentCalls;
+        if ( !wcscmp( url, L"https://device.auth.xboxlive.com/device/authenticate" ) )
+        {
+            IJsonObject *root = nullptr, *proof = nullptr;
+            HSTRING x = nullptr, y = nullptr;
+            EXPECT_EQ( parse_json( body, strlen( body ), &root ), S_OK );
+            EXPECT_EQ( get_json_object( root, L"Properties", &proof ), S_OK );
+            IJsonObject *jwk = nullptr;
+            EXPECT_EQ( get_json_object( proof, L"ProofKey", &jwk ), S_OK );
+            EXPECT_EQ( get_json_string( jwk, L"x", &x ), S_OK );
+            EXPECT_EQ( get_json_string( jwk, L"y", &y ), S_OK );
+            std::vector<BYTE> blob( sizeof( BCRYPT_ECCKEY_BLOB ) + 64 );
+            auto *header = reinterpret_cast<BCRYPT_ECCKEY_BLOB *>( blob.data() );
+            header->dwMagic = BCRYPT_ECDSA_PUBLIC_P256_MAGIC; header->cbKey = 32;
+            for ( unsigned i = 0; i < 2; ++i )
+            {
+                char *text = hstring_to_utf8( i ? y : x );
+                std::string encoded = text; free( text );
+                std::replace( encoded.begin(), encoded.end(), '-', '+' );
+                std::replace( encoded.begin(), encoded.end(), '_', '/' );
+                encoded += '=';
+                DWORD count = 32;
+                EXPECT_TRUE( CryptStringToBinaryA( encoded.c_str(), encoded.size(), CRYPT_STRING_BASE64,
+                    blob.data() + sizeof( BCRYPT_ECCKEY_BLOB ) + 32 * i, &count, nullptr, nullptr ) );
+                EXPECT_EQ( count, 32u );
+            }
+            if ( publicKey ) { BCryptDestroyKey( publicKey ); publicKey = nullptr; }
+            if ( !algorithm ) EXPECT_EQ( BCryptOpenAlgorithmProvider( &algorithm, BCRYPT_ECDSA_P256_ALGORITHM, nullptr, 0 ), 0 );
+            EXPECT_EQ( BCryptImportKeyPair( algorithm, nullptr, BCRYPT_ECCPUBLIC_BLOB, &publicKey,
+                blob.data(), blob.size(), 0 ), 0 );
+            WindowsDeleteString( x ); WindowsDeleteString( y ); jwk->Release(); proof->Release(); root->Release();
+        }
+        auto hr = SyntheticTransport::Http( method, url, body, headers, accept, output, size );
+        if ( switchDuringSisu && !wcscmp( url, L"https://sisu.xboxlive.com/authorize" ) ) ++generation;
+        return hr;
+    }
+    HRESULT HttpRaw( const WCHAR *method, const WCHAR *url, const WCHAR *headers, const void *body,
+                     DWORD size, DWORD *status, BYTE **output, SIZE_T *length ) override
+    {
+        if ( userOnly && !wcscmp( url, L"https://user.auth.xboxlive.com/user/authenticate" ) )
+        {
+            ++userAuthCalls; *status = 200;
+            EXPECT_NE( strstr(static_cast<const char *>(body), "synthetic-rps"), nullptr );
+            EXPECT_EQ( strstr(static_cast<const char *>(body), "TitleToken"), nullptr );
+            return Reply( R"({"Token":"synthetic-user-token","NotAfter":"2099-01-01T00:00:00Z"})", output, length );
+        }
+        auto hr = SyntheticTransport::HttpRaw( method, url, headers, body, size, status, output, length );
+        if ( userOnly && SUCCEEDED(hr) && *status == 200 )
+        {
+            std::string response(reinterpret_cast<char *>(*output), *length);
+            auto pos = response.find("\"uhs\"");
+            if ( pos != std::string::npos ) response.insert(pos, "\"gtg\":\"Synthetic\",\"agg\":\"Adult\",");
+            free(*output); *output = nullptr; *length = 0;
+            hr = Reply(response, output, length);
+            EXPECT_EQ(strstr(static_cast<const char *>(body), "TitleToken"), nullptr);
+        }
+        if ( switchedDuringXsts ) ++generation;
+        if ( duringXsts ) duringXsts();
+        return hr;
+    }
+};
+struct SessionFixture
+{
+    Apartment apartment;
+    SessionTransport transport;
+    NexusAuthApiV1 api = SessionApi();
+    NexusAuthSession *session = nullptr;
+    SessionFixture()
+    {
+        auto context = SessionContext();
+        EXPECT_EQ( OpenAuthSession( &context, transport, &session ), S_OK );
+    }
+    ~SessionFixture() { api.close( session ); }
+    std::unique_ptr<NexusAuthResultV1, void(*)(NexusAuthResultV1 *)> Call( NexusAuthRequestV1 request = SessionRequest() )
+    {
+        NexusAuthResultV1 *result = nullptr;
+        EXPECT_EQ( api.request( session, &request, &result ), S_OK );
+        return { result, api.free_result };
+    }
+};
+bool VerifySessionSignature( SessionTransport &transport, const char *signature, const BYTE *body, size_t size )
+{
+    BYTE raw[76]; DWORD count = sizeof( raw );
+    if ( !signature || !CryptStringToBinaryA( signature, 104, CRYPT_STRING_BASE64, raw, &count, nullptr, nullptr ) || count != 76 ) return false;
+    std::vector<BYTE> input;
+    input.insert( input.end(), raw, raw + 4 ); input.push_back( 0 );
+    input.insert( input.end(), raw + 4, raw + 12 ); input.push_back( 0 );
+    // Independently specified request, including separators and embedded NULs.
+    const char fields[] = "POST\0/api/data?x=1\0XBL3.0 x=synthetic-user-hash;synthetic-xsts";
+    input.insert( input.end(), fields, fields + sizeof( fields ) );
+    if ( size ) input.insert( input.end(), body, body + size );
+    input.push_back( 0 );
+    BYTE digest[32];
+    return HashForVerification( input.data(), input.size(), digest ) == 0 &&
+           BCryptVerifySignature( transport.publicKey, nullptr, digest, 32, raw + 12, 64, 0 ) == 0;
+}
+}
+TEST( NexusAuthSession, SignsExactBinaryBodyWithTheProofKeyUsedForDeviceAndXsts )
+{
+    SessionFixture fixture;
+    BYTE body[] = { 0, 0xff, 0x80, 'A', 0 };
+    auto request = SessionRequest(); request.body = body; request.body_size = sizeof( body );
+    auto result = fixture.Call( request ); ASSERT_NE( result, nullptr );
+    ASSERT_EQ( result->outcome, NexusAuthSuccess );
+    EXPECT_STREQ( result->xbox_user_id, "1234567890123456" );
+    EXPECT_STREQ( result->account_id, "provider-fixture-account-A" );
+    EXPECT_STREQ( result->gamertag, "Synthetic" ); EXPECT_STREQ( result->age_group, "Adult" );
+    EXPECT_EQ( result->profile_provenance, 7u );
+    ASSERT_TRUE( VerifySessionSignature( fixture.transport, result->signature, body, sizeof( body ) ) );
+    body[3] ^= 1;
+    EXPECT_FALSE( VerifySessionSignature( fixture.transport, result->signature, body, sizeof( body ) ) );
+    EXPECT_FALSE( VerifySessionSignature( fixture.transport, result->signature, body, 0 ) );
+    EXPECT_EQ( fixture.transport.backendCalls, 0u );
+}
+
+TEST( NexusAuthSession, PolicyHeaderIntentAndAccountDenialsStartNoNetworkWork )
+{
+    SessionFixture fixture;
+    for ( unsigned variant = 0; variant < 6; ++variant )
+    {
+        auto request = SessionRequest();
+        switch ( variant )
+        {
+        case 0: request.target = "unmeasured-target"; break;
+        case 1: request.policy = "MBI_SSL"; break;
+        case 2: request.scope = "xboxlive.signin"; break;
+        case 3: request.headers = "X-Original: supplied"; break;
+        case 4: request.client_id = "foreign-client"; break;
+        case 5: request.intent = NexusAuthSwitch; break;
+        }
+        auto result = fixture.Call( request ); ASSERT_NE( result, nullptr );
+        EXPECT_EQ( result->outcome, variant < 5 ? NexusAuthUnsupported : NexusAuthInteractionRequired );
+        EXPECT_EQ( result->token, nullptr ); EXPECT_EQ( result->signature, nullptr );
+    }
+    auto request = SessionRequest(); request.account_generation = 8;
+    auto result = fixture.Call( request ); ASSERT_NE( result, nullptr );
+    EXPECT_EQ( result->outcome, NexusAuthAccountChanged );
+    EXPECT_EQ( fixture.transport.httpCalls + fixture.transport.rawCalls + fixture.transport.ticketCalls, 0u );
+}
+TEST( NexusAuthSession, InteractiveMayReuseTheSelectedAccountWithoutOpeningUi )
+{
+    SessionFixture fixture;
+    auto request = SessionRequest(); request.intent = NexusAuthInteractive;
+    auto result = fixture.Call( request ); ASSERT_NE( result, nullptr );
+    EXPECT_EQ( result->outcome, NexusAuthSuccess );
+    EXPECT_GT( fixture.transport.ticketCalls, 0u );
+}
+TEST( NexusAuthSession, InteractiveDoesNotHideBrokerInteractionRequirement )
+{
+    SessionFixture fixture;
+    fixture.transport.requireInteraction = true;
+    auto request = SessionRequest(); request.intent = NexusAuthInteractive;
+    auto result = fixture.Call( request ); ASSERT_NE( result, nullptr );
+    EXPECT_EQ( result->outcome, NexusAuthInteractionRequired );
+    EXPECT_EQ( result->token, nullptr ); EXPECT_EQ( result->signature, nullptr );
+    EXPECT_EQ( fixture.transport.ticketCalls, 1u );
+    EXPECT_EQ( fixture.transport.rawCalls, 0u );
+}
+TEST( NexusAuthSession, RejectsAccountSwitchDuringSisuXstsAndFinalSigningValidation )
+{
+    for ( unsigned stage = 0; stage < 3; ++stage )
+    {
+        SessionFixture fixture;
+        fixture.transport.switchDuringSisu = stage == 0;
+        fixture.transport.switchedDuringXsts = stage == 1;
+        fixture.transport.switchAfterSigning = stage == 2;
+        auto result = fixture.Call(); ASSERT_NE( result, nullptr );
+        EXPECT_EQ( result->outcome, NexusAuthAccountChanged ) << stage;
+        EXPECT_EQ( result->token, nullptr ); EXPECT_EQ( result->signature, nullptr );
+        EXPECT_EQ( result->profile_provenance, 0u );
+    }
+}
+TEST( NexusAuthSession, MissingForeignTitleAndWrongXstsIdentityNeverPublish )
+{
+    for ( unsigned variant = 0; variant < 3; ++variant )
+    {
+        SessionFixture fixture;
+        if ( variant == 0 ) fixture.transport.titleToken = false;
+        if ( variant == 1 ) fixture.transport.titleTokenClaim = R"(,"DisplayClaims":{"xti":{"tid":9999}})";
+        if ( variant == 2 ) fixture.transport.claimXid = "9999999999";
+        auto result = fixture.Call(); ASSERT_NE( result, nullptr );
+        EXPECT_NE( result->outcome, NexusAuthSuccess );
+        EXPECT_EQ( result->token, nullptr ); EXPECT_EQ( result->signature, nullptr );
+    }
+}
+TEST( NexusAuthSession, EndpointAndPolicyLimitsNeverReturnUnsignedSuccess )
+{
+    for ( unsigned variant = 0; variant < 4; ++variant )
+    {
+        SessionFixture fixture;
+        auto request = SessionRequest();
+        std::vector<BYTE> body(1025, 0xff);
+        if ( variant == 0 ) request.url = "https://foreign.example.invalid/api";
+        if ( variant == 1 ) { request.body = body.data(); request.body_size = body.size(); }
+        if ( variant == 2 ) fixture.transport.currentEndpoints = R"({"SignaturePolicies":[],"EndPoints":[{"Protocol":"https","Host":"service.example.invalid","RelyingParty":"http://xboxlive.com","TokenType":"JWT"}]})";
+        if ( variant == 3 )
+        {
+            auto &endpoints = fixture.transport.currentEndpoints;
+            endpoints.replace( endpoints.find("\"Version\":1"), strlen("\"Version\":1"), "\"Version\":9" );
+        }
+        auto result = fixture.Call( request ); ASSERT_NE( result, nullptr );
+        EXPECT_EQ( result->outcome, NexusAuthUnsupported );
+        EXPECT_EQ( fixture.transport.rawCalls, 0u );
+        EXPECT_EQ( result->signature, nullptr );
+    }
+}
+TEST( NexusAuthSession, CacheRefreshAndInvalidationReacquireTicketsWithoutChangingProofKey )
+{
+    SessionFixture fixture;
+    auto first = fixture.Call(); ASSERT_NE( first, nullptr ); ASSERT_EQ( first->outcome, NexusAuthSuccess );
+    auto cached = fixture.Call(); ASSERT_NE( cached, nullptr ); ASSERT_EQ( cached->outcome, NexusAuthSuccess );
+    EXPECT_EQ( fixture.transport.rawCalls, 1u ); EXPECT_EQ( fixture.transport.ticketCalls, 1u );
+    auto request = SessionRequest(); request.force_refresh = 1;
+    auto refreshed = fixture.Call( request ); ASSERT_NE( refreshed, nullptr ); ASSERT_EQ( refreshed->outcome, NexusAuthSuccess );
+    EXPECT_EQ( fixture.transport.rawCalls, 2u ); EXPECT_EQ( fixture.transport.ticketCalls, 2u );
+    EXPECT_TRUE( fixture.transport.refreshObserved );
+    EXPECT_TRUE( VerifySessionSignature( fixture.transport, first->signature, nullptr, 0 ) );
+    fixture.api.invalidate( fixture.session );
+    auto invalidated = fixture.Call(); ASSERT_NE( invalidated, nullptr ); ASSERT_EQ( invalidated->outcome, NexusAuthSuccess );
+    EXPECT_EQ( fixture.transport.rawCalls, 3u ); EXPECT_EQ( fixture.transport.ticketCalls, 3u );
+    EXPECT_GT( invalidated->cache_generation, first->cache_generation );
+}
+TEST( NexusAuthSession, ExpiredOrMissingXstsLifetimeNeverPublishesOrPersists )
+{
+    for ( const auto lifetime : { "", "2020-01-01T00:00:00Z", "malformed" } )
+    {
+        SessionFixture fixture; fixture.transport.notAfter = lifetime;
+        auto first = fixture.Call(); ASSERT_NE( first, nullptr ); EXPECT_EQ( first->outcome, NexusAuthExpired );
+        auto second = fixture.Call(); ASSERT_NE( second, nullptr ); EXPECT_EQ( second->outcome, NexusAuthExpired );
+        EXPECT_EQ( fixture.transport.rawCalls, 2u );
+        EXPECT_EQ( second->token, nullptr );
+    }
+}
+TEST( NexusAuthSession, CancellationAndInvalidationDuringXstsDiscardLateReplies )
+{
+    for ( const bool cancel : { true, false } )
+    {
+        SessionFixture fixture;
+        fixture.transport.duringXsts = [&] {
+            if ( cancel ) fixture.api.cancel( fixture.session );
+            else fixture.api.invalidate( fixture.session );
+        };
+        auto result = fixture.Call(); ASSERT_NE( result, nullptr );
+        EXPECT_EQ( result->outcome, NexusAuthCancelled ); EXPECT_EQ( result->token, nullptr );
+        EXPECT_EQ( result->signature, nullptr );
+    }
+}
+TEST( NexusAuthSession, TransportFailuresStaySeparateFromCompletedProviderOutcomes )
+{
+    SessionFixture fixture;
+    fixture.transport.backendFailure = E_FAIL;
+    fixture.transport.measuredSisuFailure = HRESULT_FROM_WIN32( ERROR_WINHTTP_CANNOT_CONNECT );
+    auto request = SessionRequest(); NexusAuthResultV1 *result = reinterpret_cast<NexusAuthResultV1 *>(1);
+    EXPECT_EQ( fixture.api.request( fixture.session, &request, &result ), HRESULT_FROM_WIN32( ERROR_WINHTTP_CANNOT_CONNECT ) );
+    EXPECT_EQ( result, nullptr );
+}
+
+TEST( NexusAuthSession, CloseCancelsHeldXstsAndRetainsTransportUntilTheWorkerReturns )
+{
+    SessionFixture fixture;
+    fixture.transport.blockAuthorization = true;
+    const auto session = fixture.session;
+    auto pending = std::async( std::launch::async, [&] {
+        Apartment apartment;
+        auto request = SessionRequest(); NexusAuthResultV1 *result = nullptr;
+        auto hr = fixture.api.request( session, &request, &result );
+        return std::pair{ hr, result };
+    } );
+    ASSERT_EQ( WaitForSingleObject( fixture.transport.authorizationEntered, 5000 ), WAIT_OBJECT_0 );
+    fixture.api.close( fixture.session ); fixture.session = nullptr;
+    EXPECT_EQ( pending.wait_for( std::chrono::milliseconds( 10 ) ), std::future_status::timeout );
+    SetEvent( fixture.transport.authorizationContinue );
+    auto [hr, result] = pending.get(); ASSERT_EQ( hr, S_OK ); ASSERT_NE( result, nullptr );
+    EXPECT_EQ( result->outcome, NexusAuthCancelled ); EXPECT_EQ( result->token, nullptr );
+    fixture.api.free_result( result );
+}
+TEST( NexusAuthSession, SeparateAccountsNeverShareAuthorizationOrAccountIdentifiers )
+{
+    SessionFixture first, second;
+    second.transport.account = "provider-fixture-account-B";
+    second.transport.xid = second.transport.claimXid = "2234567890123456";
+    auto a = first.Call(); auto b = second.Call();
+    ASSERT_NE( a, nullptr ); ASSERT_NE( b, nullptr );
+    EXPECT_EQ( a->outcome, NexusAuthSuccess ); EXPECT_EQ( b->outcome, NexusAuthSuccess );
+    EXPECT_STREQ( a->account_id, "provider-fixture-account-A" );
+    EXPECT_STREQ( b->account_id, "provider-fixture-account-B" );
+    EXPECT_STREQ( b->xbox_user_id, "2234567890123456" );
+    EXPECT_EQ( first.transport.rawCalls, 1u ); EXPECT_EQ( second.transport.rawCalls, 1u );
+    EXPECT_FALSE( VerifySessionSignature( second.transport, a->signature, nullptr, 0 ) );
+}
+TEST( NexusAuthSession, AbiRejectsInvalidVersionsAndBinaryLengthsBeforeAnyTransport )
+{
+    SessionFixture fixture;
+    auto request = SessionRequest(); NexusAuthResultV1 *result = nullptr;
+    request.body_size = 1;
+    EXPECT_EQ( fixture.api.request( fixture.session, &request, &result ), E_INVALIDARG );
+    request.body_size = 0; request.version = 2;
+    EXPECT_EQ( fixture.api.request( fixture.session, &request, &result ), E_INVALIDARG );
+    request.version = 1; request.size--;
+    EXPECT_EQ( fixture.api.request( fixture.session, &request, &result ), E_INVALIDARG );
+    NexusAuthApiV1 api{}; api.size = sizeof( api );
+    EXPECT_EQ( NexusAuthGetApi( 2, &api ), E_INVALIDARG );
+    EXPECT_EQ( fixture.transport.ticketCalls + fixture.transport.httpCalls, 0u );
+}
+
+TEST( NexusAuthSession, PublicEs256XblPolicyMetadataIsValidatedBeforeSigning )
+{
+    for ( const auto algorithm : { "ES256", "UnsupportedAlgorithm" } )
+    {
+        SessionFixture fixture;
+        auto &metadata = fixture.transport.currentEndpoints;
+        const auto position = metadata.find( "\"MaxBodyBytes\":1024" );
+        ASSERT_NE( position, std::string::npos );
+        metadata.insert( position, std::string( "\"SupportedAlgorithms\":[\"" ) + algorithm +
+            "\"],\"SupportedSignatureTypes\":[\"XBL\"]," );
+        auto result = fixture.Call(); ASSERT_NE( result, nullptr );
+        if ( !strcmp( algorithm, "ES256" ) ) EXPECT_EQ( result->outcome, NexusAuthSuccess );
+        else
+        {
+            EXPECT_EQ( result->outcome, NexusAuthUnsupported );
+            EXPECT_EQ( result->token, nullptr ); EXPECT_EQ( result->signature, nullptr );
+        }
+    }
+}
+TEST( NexusAuthSession, UnknownSignaturePolicyFieldsNeverReturnASignature )
+{
+    SessionFixture fixture;
+    auto &metadata = fixture.transport.currentEndpoints;
+    const auto position = metadata.find( "\"MaxBodyBytes\":1024" );
+    ASSERT_NE( position, std::string::npos );
+    metadata.insert( position, "\"UnimplementedPolicyField\":[\"X-Fixture-Header\"]," );
+    auto result = fixture.Call(); ASSERT_NE( result, nullptr );
+    EXPECT_EQ( result->outcome, NexusAuthUnsupported );
+    EXPECT_EQ( result->token, nullptr ); EXPECT_EQ( result->signature, nullptr );
+    EXPECT_EQ( fixture.transport.rawCalls, 0u );
+}
+TEST( NexusAuthSession, AlternateAuthorityHeadersAndExpiredTicketsFailExplicitly )
+{
+    for ( const auto url : { "https://user:password@service.example.invalid/api/data",
+                             "https://service.example.invalid:444/api/data",
+                             "https://service.example.invalid/api/data#fragment" } )
+    {
+        SessionFixture fixture; auto request = SessionRequest(); request.url = url;
+        auto result = fixture.Call( request ); ASSERT_NE( result, nullptr );
+        EXPECT_EQ( result->outcome, NexusAuthUnsupported ); EXPECT_EQ( result->token, nullptr );
+        EXPECT_EQ( fixture.transport.rawCalls, 0u );
+    }
+    SessionFixture headers; auto request = SessionRequest(); request.headers = "X-Test: value\r\nContent-Type: application/octet-stream\r\n";
+    auto result = headers.Call( request ); ASSERT_NE( result, nullptr );
+    EXPECT_EQ( result->outcome, NexusAuthUnsupported ); EXPECT_EQ( headers.transport.httpCalls, 0u );
+    SessionFixture expired; expired.transport.ticketLifetime = 0;
+    auto expiry = expired.Call(); ASSERT_NE( expiry, nullptr );
+    EXPECT_NE( expiry->outcome, NexusAuthSuccess ); EXPECT_EQ( expiry->token, nullptr );
+    EXPECT_EQ( expired.transport.rawCalls, 0u );
+}
+
+TEST( NexusAuthSession, TicketExpiryDuringXstsNeverPublishesAnExpiredMinimumLifetime )
+{
+    SessionFixture fixture;
+    fixture.transport.duringXsts = [&] { fixture.transport.clockOffset = 3601ull * 10000000; };
+    auto result = fixture.Call(); ASSERT_NE( result, nullptr );
+    EXPECT_EQ( result->outcome, NexusAuthExpired );
+    EXPECT_EQ( result->token, nullptr ); EXPECT_EQ( result->signature, nullptr );
+}
+TEST( NexusAuthSession, CompletedServiceDenialsRemainDistinctFromTransportFailures )
+{
+    for ( const bool xsts : { true, false } )
+    {
+        SessionFixture fixture;
+        if ( xsts ) fixture.transport.xstsStatus = 401;
+        else fixture.transport.protocolStatus = 403;
+        auto result = fixture.Call(); ASSERT_NE( result, nullptr );
+        EXPECT_EQ( result->outcome, NexusAuthProviderError );
+        EXPECT_EQ( result->http_status, xsts ? 401u : 403u );
+        EXPECT_EQ( result->token, nullptr ); EXPECT_EQ( result->signature, nullptr );
+    }
+}
+TEST( NexusAuthSession, NativeCWorkerDoesNotNeedToInitializeComBeforeCallingTheAbi )
+{
+    SessionFixture fixture;
+    auto pending = std::async( std::launch::async, [&] { return fixture.Call(); } );
+    auto result = pending.get(); ASSERT_NE( result, nullptr );
+    EXPECT_EQ( result->outcome, NexusAuthSuccess );
+}
+
+#include "../../src/System/User/SessionWire.h"
+namespace
+{
+class BrokerWireTransport : public SyntheticTransport
+{
+public:
+    std::string malformed, error;
+    bool cancelAfter = false, failAllocation = false;
+    bool clientCapability = false;
+    bool userOnlyCapability = false, omitUserOnlyMode = false;
+    std::string resolvedClient = "fixture-client";
+    unsigned calls = 0;
+    HRESULT transportStatus = S_OK;
+    std::string id = "nexus-msa:" + std::string( 64, 'a' );
+    HRESULT BackendCancellable( UINT16 type, const char *body, UINT16 size, char **response,
+        UINT16 *responseSize, const std::atomic<bool> &cancel ) override
+    {
+        *response = nullptr; *responseSize = 0; ++calls;
+        EXPECT_EQ( type, 11 );
+        if ( cancel ) return E_ABORT;
+        if ( failAllocation ) throw std::bad_alloc();
+        if ( FAILED( transportStatus ) ) return transportStatus;
+        nexus::XmlNode request;
+        EXPECT_EQ( nexus::ParseXml( std::string_view( body, size ), request ), S_OK );
+        EXPECT_EQ( request.name, "SessionBrokerRequest" );
+        nexus::XmlNode result{ "SessionBrokerResponse" };
+        auto add = [&]( const char *name, std::string value ) { result.children.push_back( { name, std::move( value ) } ); };
+        add( "Version", "1" ); add( "Correlation", request.child( "Correlation" )->text );
+        add( "Status", error.empty() ? "ok" : "error" );
+        if ( !error.empty() ) add( "Error", error );
+        else
+        {
+            const auto operation = request.child( "Operation" )->text;
+            if ( operation != "capabilities" && request.child("CredentialMode") && !omitUserOnlyMode ) add("CredentialMode", "user-only");
+            if ( operation == "capabilities" ) add( "Capabilities", std::string("open tickets validate msa-binding-v1 ticket-generation-v1") +
+                (clientCapability ? " resolve-client-v1" : "") + (userOnlyCapability ? " user-only-rps-v1" : "") );
+            else if ( operation == "resolve-client" )
+            {
+                EXPECT_TRUE( request.child( "Client" )->text.empty() );
+                add( "Client", resolvedClient );
+            }
+            else if ( operation == "open" )
+            {
+                EXPECT_EQ( request.child( "Generation" )->text, "0" );
+                add( "Account", std::string( 64, 'b' ) ); add( "AccountId", id );
+                add( "IdentitySource", "authenticated-msa-derived-v1" ); add( "Generation", "18446744073709551601" );
+                add( "Expires", std::to_string( SessionTime() + 36000000000ull ) );
+            }
+            else if ( operation == "tickets" )
+            {
+                add( "AccountId", id ); add( "IdentitySource", "authenticated-msa-derived-v1" );
+                add( "Generation", request.child( "Generation" )->text ); add( "TicketGeneration", "3" );
+                add( "User", "t=synthetic&ticket=value" ); add( "Device", "d=synthetic" );
+                auto expires = std::to_string( SessionTime() + 36000000000ull );
+                add( "UserExpires", expires ); add( "DeviceExpires", expires ); add( "Expires", expires );
+            }
+        }
+        if ( malformed == "duplicate" ) add( "Version", "1" );
+        if ( malformed == "correlation" ) result.children[1].text = "0";
+        if ( malformed == "overflow" ) result.children[0].text = "18446744073709551616";
+        std::string encoded;
+        EXPECT_EQ( nexus::SerializeXml( result, encoded ), S_OK );
+        if ( malformed == "empty" ) encoded.clear();
+        *response = static_cast<char *>( malloc( encoded.size() ) );
+        memcpy( *response, encoded.data(), encoded.size() ); *responseSize = encoded.size();
+        if ( cancelAfter ) const_cast<std::atomic<bool> &>( cancel ) = true;
+        return S_OK;
+    }
+};
+}
+TEST( NexusSessionBrokerWire, UserOnlyRequiresCapabilityAndEchoedCredentialMode )
+{
+    BrokerWireTransport transport;
+    nexus::auth::TicketRequest request{ "https://xsts.auth.xboxlive.com", "", "Fixture.Package_123", "", 0, 4660 };
+    request.userOnly = true;
+    const std::atomic<bool> cancel{false};
+    nexus::auth::Binding binding;
+    EXPECT_EQ( nexus::auth::wire::Resolve(transport, request, binding, cancel), E_NOTIMPL );
+    transport.userOnlyCapability = true;
+    ASSERT_EQ( nexus::auth::wire::Resolve(transport, request, binding, cancel), S_OK );
+    request.account = binding.account; request.generation = binding.generation;
+    nexus::auth::Tickets tickets;
+    ASSERT_EQ( nexus::auth::wire::TicketsFor(transport, request, tickets, cancel), S_OK );
+    EXPECT_TRUE( tickets.userOnly );
+    transport.omitUserOnlyMode = true;
+    EXPECT_EQ( nexus::auth::wire::TicketsFor(transport, request, tickets, cancel), E_UNEXPECTED );
+    EXPECT_TRUE( tickets.user.empty() );
+}
+TEST( NexusSessionBrokerWire, ResolvesOnlyAnExplicitlySupportedAndWellFormedClient )
+{
+    BrokerWireTransport transport;
+    nexus::auth::TicketRequest request{ "https://xsts.auth.xboxlive.com", "", "Fixture.Package_123", "", 0, 4660 };
+    request.correlation = 123;
+    const std::atomic<bool> cancel{false};
+    std::string client = "stale";
+    EXPECT_EQ( nexus::auth::wire::ResolveClient( transport, request, client, cancel ), E_NOTIMPL );
+    EXPECT_TRUE( client.empty() );
+    transport.clientCapability = true;
+    ASSERT_EQ( nexus::auth::wire::ResolveClient( transport, request, client, cancel ), S_OK );
+    EXPECT_EQ( client, "fixture-client" );
+    for ( const auto invalid : { "", "invalid/client", "bad\nvalue" } )
+    {
+        transport.resolvedClient = invalid;
+        EXPECT_EQ( nexus::auth::wire::ResolveClient( transport, request, client, cancel ), E_UNEXPECTED );
+        EXPECT_TRUE( client.empty() );
+    }
+    transport.resolvedClient = "fixture-client";
+    transport.error = "context-denied";
+    EXPECT_EQ( nexus::auth::wire::ResolveClient( transport, request, client, cancel ), E_ACCESSDENIED );
+    EXPECT_TRUE( client.empty() );
+}
+TEST( NexusAuthSession, ClientResolverRejectsInvalidContextBeforeTransport )
+{
+    NexusAuthClientV1 client{ sizeof(client), 1 };
+    EXPECT_EQ( NexusAuthResolveClient( nullptr, 1, nullptr ), E_POINTER );
+    EXPECT_EQ( NexusAuthResolveClient( nullptr, 1, &client ), E_INVALIDARG );
+    NexusAuthContextV1 context{ sizeof(context), 1, "https://xsts.auth.xboxlive.com", "", "Fixture.Package_123", "", 0, 0, 0 };
+    EXPECT_EQ( NexusAuthResolveClient( &context, 1, &client ), E_INVALIDARG );
+    context.title_id = 4660;
+    context.client_id = "caller-selected";
+    EXPECT_EQ( NexusAuthResolveClient( &context, 1, &client ), E_INVALIDARG );
+    context.client_id = "";
+    context.account_generation = 1;
+    EXPECT_EQ( NexusAuthResolveClient( &context, 1, &client ), E_INVALIDARG );
+    EXPECT_EQ( client.client_id[0], '\0' );
+}
+TEST( NexusSessionBrokerWire, DiscoversBootstrapsAndCarriesExactAccountAndTicketGenerations )
+{
+    BrokerWireTransport transport;
+    nexus::auth::TicketRequest request{ "https://xsts.auth.xboxlive.com", "", "Fixture.Package_123", "fixture-client", 0, 4660 };
+    request.correlation = 18446744073709551599ull;
+    const std::atomic<bool> cancel{false};
+    nexus::auth::Binding binding;
+    ASSERT_EQ( nexus::auth::wire::Resolve( transport, request, binding, cancel ), S_OK );
+    EXPECT_EQ( binding.generation, 18446744073709551601ull );
+    request.account = binding.account; request.generation = binding.generation;
+    nexus::auth::Tickets tickets;
+    ASSERT_EQ( nexus::auth::wire::TicketsFor( transport, request, tickets, cancel ), S_OK );
+    EXPECT_EQ( tickets.bindingVersion, 2u ); EXPECT_EQ( tickets.ticketGeneration, 3u );
+    EXPECT_EQ( tickets.xuid, 0u ); EXPECT_TRUE( tickets.environment.empty() ); EXPECT_TRUE( tickets.sandbox.empty() );
+    EXPECT_EQ( tickets.user, "t=synthetic&ticket=value" );
+    request.ticketGeneration = tickets.ticketGeneration;
+    EXPECT_EQ( nexus::auth::wire::Validate( transport, request, cancel ), S_OK );
+    EXPECT_EQ( transport.calls, 4u );
+}
+TEST( NexusSessionBrokerWire, RejectsAmbiguousRepliesAndPreservesTypedAndTransportFailures )
+{
+    BrokerWireTransport transport;
+    nexus::auth::TicketRequest request; request.correlation = 99;
+    std::atomic<bool> cancel{false};
+    for ( const auto invalid : { "duplicate", "correlation", "overflow" } )
+    {
+        transport.malformed = invalid;
+        EXPECT_EQ( nexus::auth::wire::Validate( transport, request, cancel ), E_UNEXPECTED );
+    }
+    transport.malformed = "empty";
+    EXPECT_EQ( nexus::auth::wire::Validate( transport, request, cancel ), E_NOTIMPL );
+    transport.malformed.clear();
+    for ( const auto &[error, expected] : std::initializer_list<std::pair<const char *, HRESULT>>{
+        { "account-changed", E_ACCESSDENIED }, { "cancelled", E_ABORT },
+        { "interaction-required", nexus::auth::wire::InteractionRequired },
+        { "metadata-unavailable", nexus::auth::wire::ClaimsUnavailable },
+        { "expired", nexus::auth::wire::Expired }, { "provider-failure", nexus::auth::wire::ProviderFailure }, { "unsupported-capability", E_NOTIMPL } } )
+    {
+        transport.error = error;
+        EXPECT_EQ( nexus::auth::wire::Validate( transport, request, cancel ), expected );
+    }
+    transport.error.clear(); transport.transportStatus = HRESULT_FROM_WIN32( ERROR_CONNECTION_ABORTED );
+    EXPECT_EQ( nexus::auth::wire::Validate( transport, request, cancel ), transport.transportStatus );
+    transport.transportStatus = S_OK; transport.cancelAfter = true;
+    EXPECT_EQ( nexus::auth::wire::Validate( transport, request, cancel ), E_ABORT );
+
+    cancel = false;
+    transport.failAllocation = true;
+    nexus::auth::Binding binding;
+    nexus::auth::Tickets tickets;
+    EXPECT_EQ( nexus::auth::wire::Resolve( transport, request, binding, cancel ), E_OUTOFMEMORY );
+    EXPECT_EQ( nexus::auth::wire::TicketsFor( transport, request, tickets, cancel ), E_OUTOFMEMORY );
+    EXPECT_EQ( nexus::auth::wire::Validate( transport, request, cancel ), E_OUTOFMEMORY );
+}
+TEST( NexusAuthSession, MsaBrokerBindingUsesIssuedXboxClaimsAndLeavesUnavailableMetadataEmpty )
+{
+    SessionFixture fixture; fixture.transport.msaBinding = true;
+    auto result = fixture.Call(); ASSERT_NE( result, nullptr );
+    ASSERT_EQ( result->outcome, NexusAuthSuccess );
+    EXPECT_STREQ( result->xbox_user_id, "1234567890123456" );
+    EXPECT_STREQ( result->environment, "" ); EXPECT_STREQ( result->sandbox, "" );
+    EXPECT_TRUE( result->profile_provenance & NEXUS_AUTH_PROFILE_MSA_BINDING );
+    EXPECT_FALSE( result->profile_provenance & NEXUS_AUTH_PROFILE_BROKER );
+}
+
+TEST( NexusAuthSession, UserOnlyAuthenticatesWithoutSisuTitleTokenOrTitleEndpoints )
+{
+    Apartment apartment; SessionTransport transport; transport.userOnly = true; transport.msaBinding = true;
+    auto context = SessionContext(); context.client_id = nullptr;
+    NexusAuthSession *session = nullptr;
+    auto api = SessionApi();
+    ASSERT_EQ( OpenAuthSessionMode(&context, transport, &session, true), S_OK );
+    auto request = SessionRequest(); request.target = "xboxlive.signin"; request.policy = "DELEGATION";
+    NexusAuthResultV1 *result = nullptr;
+    ASSERT_EQ(api.request(session, &request, &result), S_OK);
+    ASSERT_NE(result, nullptr);
+    EXPECT_EQ(result->outcome, NexusAuthSuccess);
+    EXPECT_TRUE(result->profile_provenance & NEXUS_AUTH_PROFILE_USER_ONLY);
+    EXPECT_FALSE(result->profile_provenance & NEXUS_AUTH_PROFILE_SISU);
+    EXPECT_STREQ(result->xbox_user_id, "1234567890123456");
+    EXPECT_STREQ(result->gamertag, "Synthetic"); EXPECT_STREQ(result->age_group, "Adult");
+    EXPECT_EQ(transport.userAuthCalls, 1u); EXPECT_EQ(transport.sisuCalls, 0u); EXPECT_EQ(transport.currentCalls, 0u);
+    ASSERT_NE(result->signature, nullptr);
+    EXPECT_TRUE(VerifySessionSignature(transport, result->signature, nullptr, 0));
+    api.free_result(result); api.close(session);
+}
+
+TEST( NexusAuthSession, CompactPolicyReturnsSignedXboxServiceTokenWithoutTitleCredentials )
+{
+    Apartment apartment; SessionTransport transport; transport.userOnly = true; transport.msaBinding = true;
+    auto context = SessionContext(); context.client_id = "";
+    NexusAuthSession *session = nullptr;
+    auto api = SessionApi();
+    ASSERT_EQ( OpenAuthSessionMode(&context, transport, &session, true), S_OK );
+    auto request = SessionRequest(); request.target = "user.auth.xboxlive.com"; request.policy = "MBI_SSL";
+    NexusAuthResultV1 *result = nullptr;
+    ASSERT_EQ(api.request(session, &request, &result), S_OK);
+    ASSERT_NE(result, nullptr);
+    EXPECT_EQ(result->outcome, NexusAuthSuccess);
+    ASSERT_NE(result->token, nullptr);
+    EXPECT_EQ(strncmp(result->token, "XBL3.0 x=", 9), 0);
+    EXPECT_TRUE(result->profile_provenance & NEXUS_AUTH_PROFILE_USER_ONLY);
+    EXPECT_FALSE(result->profile_provenance & NEXUS_AUTH_PROFILE_SISU);
+    EXPECT_STREQ(result->xbox_user_id, "1234567890123456");
+    EXPECT_STREQ(result->gamertag, "Synthetic"); EXPECT_STREQ(result->age_group, "Adult");
+    EXPECT_EQ(transport.userAuthCalls, 1u); EXPECT_EQ(transport.sisuCalls, 0u); EXPECT_EQ(transport.currentCalls, 0u);
+    ASSERT_NE(result->signature, nullptr);
+    EXPECT_TRUE(VerifySessionSignature(transport, result->signature, nullptr, 0));
+    api.free_result(result); api.close(session);
+}
+
+TEST( NexusAuthSession, UserOnlyAuthorizationPolicySignsWithOriginalUnselectedHeaders )
+{
+    Apartment apartment; SessionTransport transport; transport.userOnly = true; transport.msaBinding = true;
+    auto context = SessionContext(); context.client_id = "";
+    NexusAuthSession *session = nullptr; auto api = SessionApi();
+    ASSERT_EQ(OpenAuthSessionMode(&context,transport,&session,true),S_OK);
+    const BYTE body[] = {1,0,2,0xff};
+    auto request = SessionRequest(); request.target = "xboxlive.signin"; request.policy = "DELEGATION";
+    request.headers = "x-xbl-contract-version: 2\r\nContent-Type: application/json\r\nAccept: application/json\r\n";
+    request.body = body; request.body_size = sizeof(body);
+    NexusAuthResultV1 *result = nullptr;
+    ASSERT_EQ(api.request(session,&request,&result),S_OK); ASSERT_NE(result,nullptr);
+    EXPECT_EQ(result->outcome,NexusAuthSuccess);
+    if (result->signature) EXPECT_TRUE(VerifySessionSignature(transport,result->signature,body,sizeof(body)));
+    else ADD_FAILURE() << "Missing request signature";
+    api.free_result(result); api.close(session);
+}
+TEST( NexusAuthSession, UserOnlyRejectsAmbiguousOrConflictingOriginalHeadersBeforeAuthentication )
+{
+    for (const char *headers : {"X-Test: a\r\nx-test: b\r\n", "Authorization: old", "Signature: old",
+        "NoColon", "X-Test: a\nX-Other: b", " folded: invalid", "X-Test: a\r\n\r\nX-Other: b"})
+    {
+        Apartment apartment; SessionTransport transport; transport.userOnly = true; transport.msaBinding = true;
+        auto context = SessionContext(); context.client_id = "";
+        NexusAuthSession *session = nullptr; auto api = SessionApi();
+        ASSERT_EQ(OpenAuthSessionMode(&context,transport,&session,true),S_OK);
+        auto request = SessionRequest(); request.target = "xboxlive.signin"; request.policy = "DELEGATION"; request.headers = headers;
+        NexusAuthResultV1 *result = nullptr;
+        ASSERT_EQ(api.request(session,&request,&result),S_OK); ASSERT_NE(result,nullptr);
+        EXPECT_EQ(result->outcome,NexusAuthUnsupported); EXPECT_EQ(result->token,nullptr); EXPECT_EQ(transport.ticketCalls,0u);
+        api.free_result(result);api.close(session);
+    }
+}
+
+namespace
+{
+HRESULT InitializeBorrower( AuthSession &user, NexusAuthContextV1 context )
+{
+    user.selectedAccount = true;
+    user.ticketRequest = {context.provider, context.account_handle, context.package_family, "",
+                          context.account_generation, context.title_id, false};
+    user.ticketRequest.userOnly = true;
+    nexus::GameConfiguration config; config.packageFamilyName = context.package_family;
+    user.SetConfiguration(config);
+    return user.Initialize(XUserAddOptions::AddDefaultUserSilently);
+}
+}
+TEST( NexusAuthSession, RestoresUserOnlyCredentialsForIndependentSaveSession )
+{
+    Apartment apartment; SessionTransport transport;
+    transport.userOnly = true; transport.msaBinding = true; transport.secondLease = true;
+    auto context = SessionContext(); context.client_id = "";
+    auto api = SessionApi(); NexusAuthSession *raw = nullptr;
+    ASSERT_EQ(OpenAuthSessionMode(&context, transport, &raw, true), S_OK);
+    std::unique_ptr<NexusAuthSession, decltype(api.close)> owner(raw, api.close);
+    auto request = SessionRequest(); request.target = "xboxlive.signin"; request.policy = "DELEGATION";
+    NexusAuthResultV1 *result = nullptr;
+    ASSERT_EQ(api.request(raw, &request, &result), S_OK); ASSERT_NE(result, nullptr);
+    ASSERT_EQ(result->outcome, NexusAuthSuccess); api.free_result(result);
+    AuthSession borrower(transport); context.account_handle = "fixture-account-2";
+    ASSERT_EQ(InitializeBorrower(borrower, context), S_OK);
+    ASSERT_EQ(RestoreUserOnlySession(borrower, transport.account), S_OK);
+    EXPECT_EQ(transport.ticketCalls, 1u); EXPECT_EQ(transport.userAuthCalls, 1u);
+    EXPECT_EQ(borrower.ticketRequest.account, "fixture-account-2");
+    EXPECT_EQ(borrower.ticketRequest.ticketGeneration, 0u);
+    EXPECT_EQ(borrower.titleToken, nullptr); EXPECT_EQ(borrower.titleTokenTitleId, 0u);
+    borrower.initDone = 1; borrower.initResult = S_OK;
+    WCHAR *authorization = nullptr;
+    ASSERT_EQ(borrower.GetAuthorization(L"https://service.example.invalid/", &authorization), S_OK);
+    free(authorization);
+    EXPECT_EQ(transport.ticketCalls, 1u); EXPECT_EQ(transport.userAuthCalls, 1u);
+    EXPECT_EQ(transport.rawCalls, 1u) << "Save initialization fetched an already current XSTS again";
+    char signature[105]{};
+    ASSERT_EQ(borrower.GetSignature(1, request.method, request.url,
+        "XBL3.0 x=synthetic-user-hash;synthetic-xsts", 0, nullptr, signature), S_OK);
+    EXPECT_TRUE(VerifySessionSignature(transport, signature, nullptr, 0));
+    api.cancel(raw);
+    AuthSession afterCancel(transport);
+    ASSERT_EQ(InitializeBorrower(afterCancel, context), S_OK);
+    EXPECT_EQ(RestoreUserOnlySession(afterCancel, transport.account), S_FALSE);
+    EXPECT_EQ(afterCancel.userToken, nullptr);
+    EXPECT_EQ(borrower.ValidateBinding(), S_OK); EXPECT_FALSE(borrower.cancelled);
+    ASSERT_EQ(borrower.GetAuthorization(L"https://service.example.invalid/", &authorization), S_OK);
+    free(authorization);
+}
+TEST( NexusAuthSession, SharedUserOnlyStateRequiresCurrentMatchingContextAndLifetime )
+{
+    Apartment apartment; SessionTransport transport;
+    transport.userOnly = true; transport.msaBinding = true;
+    auto context = SessionContext(); context.client_id = "";
+    auto api = SessionApi(); NexusAuthSession *raw = nullptr;
+    ASSERT_EQ(OpenAuthSessionMode(&context, transport, &raw, true), S_OK);
+    std::unique_ptr<NexusAuthSession, decltype(api.close)> owner(raw, api.close);
+    auto request = SessionRequest(); request.target = "xboxlive.signin"; request.policy = "DELEGATION";
+    NexusAuthResultV1 *result = nullptr;
+    ASSERT_EQ(api.request(raw, &request, &result), S_OK); ASSERT_NE(result, nullptr);
+    ASSERT_EQ(result->outcome, NexusAuthSuccess); api.free_result(result);
+    for (unsigned variant = 0; variant < 5; ++variant)
+    {
+        AuthSession borrower(transport); auto changed = context;
+        if (variant == 0) ++changed.title_id;
+        if (variant == 1) changed.package_family = "Other.Package_123";
+        ASSERT_EQ(InitializeBorrower(borrower, changed), S_OK);
+        if (variant == 2) transport.clockOffset = 7200ull * 10000000;
+        if (variant == 3) ++transport.generation;
+        EXPECT_EQ(RestoreUserOnlySession(borrower, variant == 4 ? "different-fixture-account" : transport.account), S_FALSE) << variant;
+        EXPECT_EQ(borrower.userToken, nullptr); EXPECT_EQ(borrower.xuid, 0u);
+        transport.clockOffset = 0;
+        if (variant == 3) --transport.generation;
+    }
+    EXPECT_EQ(transport.ticketCalls, 1u); EXPECT_EQ(transport.userAuthCalls, 1u);
+}
+
+TEST( NexusAuthSession, SilentSelectedTicketsOverlapPublicMetadataDiscovery )
+{
+    class OverlapTransport : public SessionTransport
+    {
+    public:
+        HANDLE ticketsEntered=CreateEventW(nullptr,TRUE,FALSE,nullptr);
+        bool overlapped=false;
+        ~OverlapTransport() override { CloseHandle(ticketsEntered); }
+        HRESULT SessionTickets(const nexus::auth::TicketRequest &request,nexus::auth::Tickets &tickets,
+                               const std::atomic<bool> &cancel) override
+        {
+            SetEvent(ticketsEntered);
+            return SessionTransport::SessionTickets(request,tickets,cancel);
+        }
+        HRESULT Http(const WCHAR *method,const WCHAR *url,char *body,const WCHAR *headers,
+                     const WCHAR **accept,BYTE **out,SIZE_T *size) override
+        {
+            if(!wcscmp(url,L"https://title.mgt.xboxlive.com/titles/default/endpoints?type=1"))
+                overlapped=WaitForSingleObject(ticketsEntered,500)==WAIT_OBJECT_0;
+            return SessionTransport::Http(method,url,body,headers,accept,out,size);
+        }
+    } transport;
+    Apartment apartment; transport.userOnly=true; transport.msaBinding=true;
+    auto context=SessionContext(); context.client_id="";
+    auto api=SessionApi(); NexusAuthSession *raw=nullptr;
+    ASSERT_EQ(OpenAuthSessionMode(&context,transport,&raw,true),S_OK);
+    std::unique_ptr<NexusAuthSession,decltype(api.close)> owner(raw,api.close);
+    auto request=SessionRequest(); request.target="xboxlive.signin"; request.policy="DELEGATION";
+    NexusAuthResultV1 *result=nullptr;
+    ASSERT_EQ(api.request(raw,&request,&result),S_OK); ASSERT_NE(result,nullptr);
+    EXPECT_EQ(result->outcome,NexusAuthSuccess); api.free_result(result);
+    EXPECT_TRUE(transport.overlapped);
+    EXPECT_EQ(transport.ticketCalls,1u);
+}
+
+TEST( NexusAuthSession, UserOnlyUsesMatchedUnsignedEndpointWithoutInventingSignature )
+{
+    class UnsignedEndpointTransport : public SessionTransport
+    {
+    public:
+        bool wrongHash = false, refuseCanonical = true;
+        HRESULT Http(const WCHAR *method, const WCHAR *url, char *body, const WCHAR *headers,
+                const WCHAR **accept, BYTE **out, SIZE_T *size) override
+        {
+            if (!wcscmp(url, L"https://title.mgt.xboxlive.com/titles/default/endpoints?type=1"))
+                return Reply(R"({"SignaturePolicies":[{"Version":1,"MaxBodyBytes":1024}],"EndPoints":[{"Protocol":"https","Host":"service.example.invalid","Path":"/api","RelyingParty":"https://service.example.invalid/","TokenType":"JWT","SignaturePolicyIndex":0},{"Protocol":"https","Host":"rta.xboxlive.com","HostType":"fqdn","RelyingParty":"http://xboxlive.com","TokenType":"JWT","SignaturePolicyIndex":0},{"Protocol":"https","Host":"playfabapi.com","HostType":"fqdn","RelyingParty":"http://playfab.xboxlive.com/","TokenType":"JWT"}]})", out, size);
+            return SessionTransport::Http(method, url, body, headers, accept, out, size);
+        }
+        HRESULT HttpRaw(const WCHAR *method, const WCHAR *url, const WCHAR *headers, const void *body,
+                DWORD size, DWORD *status, BYTE **out, SIZE_T *length) override
+        {
+            if (std::string_view(static_cast<const char *>(body), size).find("http://playfab.xboxlive.com/") != std::string_view::npos)
+            {
+                *status = 200;
+                return Reply(std::string(R"({"Token":"synthetic-playfab-xsts","NotAfter":"2099-01-01T00:00:00Z","DisplayClaims":{"xui":[{"uhs":")") +
+                        (wrongHash ? "different-user-hash" : "synthetic-user-hash") + R"("}]}})", out, length);
+            }
+            if (refuseCanonical && std::string_view(static_cast<const char *>(body), size).find("http://xboxlive.com") != std::string_view::npos)
+                return E_ACCESSDENIED;
+            return SessionTransport::HttpRaw(method, url, headers, body, size, status, out, length);
+        }
+    } transport;
+    Apartment apartment; transport.userOnly = true; transport.msaBinding = true;
+    auto context = SessionContext(); context.client_id = "";
+    auto api = SessionApi(); NexusAuthSession *raw = nullptr;
+    ASSERT_EQ(OpenAuthSessionMode(&context, transport, &raw, true), S_OK);
+    std::unique_ptr<NexusAuthSession, decltype(api.close)> owner(raw, api.close);
+    auto request = SessionRequest(); request.target = "xboxlive.signin"; request.policy = "DELEGATION";
+    request.url = "https://playfabapi.com";
+    NexusAuthResultV1 *result = nullptr;
+    auto hr = api.request(raw, &request, &result);
+    EXPECT_TRUE(FAILED(hr) || (result && result->outcome != NexusAuthSuccess));
+    if (result) api.free_result(result); result = nullptr;
+    transport.refuseCanonical = false;
+    transport.wrongHash = true;
+    hr = api.request(raw, &request, &result);
+    EXPECT_TRUE(FAILED(hr) || (result && result->outcome != NexusAuthSuccess));
+    if (result) api.free_result(result); result = nullptr;
+    transport.wrongHash = false;
+    ASSERT_EQ(api.request(raw, &request, &result), S_OK); ASSERT_NE(result, nullptr);
+    EXPECT_EQ(result->outcome, NexusAuthSuccess);
+    ASSERT_NE(result->token, nullptr);
+    EXPECT_STREQ(result->token, "XBL3.0 x=synthetic-user-hash;synthetic-playfab-xsts");
+    ASSERT_NE(result->signature, nullptr); EXPECT_STREQ(result->signature, "");
+    EXPECT_TRUE(result->profile_provenance & NEXUS_AUTH_PROFILE_UNSIGNED_ENDPOINT);
+    EXPECT_GT(transport.rawCalls, 0u) << "The supplemental token alone must not establish the profile";
+    api.free_result(result);
+    request.url = "wss://rta.xboxlive.com/connect"; result = nullptr;
+    ASSERT_EQ(api.request(raw, &request, &result), S_OK); ASSERT_NE(result, nullptr);
+    EXPECT_EQ(result->outcome, NexusAuthSuccess);
+    ASSERT_NE(result->signature, nullptr); EXPECT_EQ(strlen(result->signature), 104u);
+    EXPECT_FALSE(result->profile_provenance & NEXUS_AUTH_PROFILE_UNSIGNED_ENDPOINT);
+    api.free_result(result);
+    for (const auto *url : {"wss://rta.xboxlive.com:444/connect", "ws://rta.xboxlive.com/connect",
+            "wss://user@rta.xboxlive.com/connect", "wss://rta.xboxlive.com.example.invalid/connect", "https://notplayfabapi.com", "https://playfabapi.com.example.invalid",
+            "https://user@playfabapi.com", "https://playfabapi.com:444", "http://playfabapi.com"})
+    {
+        request.url = url; result = nullptr;
+        ASSERT_EQ(api.request(raw, &request, &result), S_OK); ASSERT_NE(result, nullptr);
+        EXPECT_EQ(result->outcome, NexusAuthUnsupported) << url;
+        EXPECT_EQ(result->token, nullptr); EXPECT_EQ(result->signature, nullptr);
+        api.free_result(result);
+    }
 }
 
 /* Issue #666: an endpoint configured with neither TokenType nor a signature

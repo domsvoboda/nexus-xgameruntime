@@ -8,7 +8,6 @@
  * separate 120 s deadline. */
 #include <stdint.h>
 
-#define ASSOCIATED_MAX_PRODUCTS 100 /* existing catalog_fetch batch capacity */
 #define ASSOCIATED_SERVICE_PAGE 25  /* documented GDK/default service window */
 #define ASSOCIATED_MAX_PAGES 1024
 
@@ -125,36 +124,23 @@ static HRESULT associated_related( IJsonObject *product, const char *root )
 }
 
 
-static HRESULT associated_fetch( const char *request, LONG *canceled, struct entitled_snapshot **out )
+static HRESULT associated_ids( const char *parent, const char *market, const char *language, LONG *canceled,
+                               ULONGLONG deadline, BOOL for_purchase, char (*storage)[13], UINT32 *out_count,
+                               const char *const *requested = nullptr, UINT32 requested_count = 0 )
 {
-    xmlDocPtr doc = NULL, license_doc = NULL;
-    xmlNodePtr root, license_root;
-    char *parent = NULL, *market = NULL, *language = NULL;
-    char storage[ASSOCIATED_MAX_PRODUCTS][13];
     UINT32 count = 0, pages = 0;
-    UINT64 kinds, skip = 0, expiry;
-    ULONGLONG deadline = GetTickCount64() + 120000;
-    BYTE *bytes = NULL, *metadata = NULL;
-    SIZE_T length = 0, metadata_length = 0;
-    HRESULT hr = E_UNEXPECTED, com = CoInitializeEx( NULL, COINIT_MULTITHREADED );
-    struct entitled_snapshot *catalog = NULL, *owned = NULL;
-    *out = NULL;
-    doc = xmlReadMemory( request, strlen( request ), NULL, NULL, XML_PARSE_NONET );
-    if ( !doc ) goto done;
-    root = xmlDocGetRootElement( doc );
-    parent = entitled_text( root, "ParentProductId" );
-    market = entitled_text( root, "Market" );
-    language = entitled_text( root, "Language" );
-    if ( !parent || !entitled_id( parent ) || strcmp( parent, GetStoreProductId() ) || !market ||
-         strlen( market ) != 2 || !language || !language[0] ||
-         FAILED( entitled_uint( root, "ProductKinds", &kinds ) ) || !kinds || ( kinds & ~31 ) )
-        goto done;
-    for ( UINT32 i = 0; market[i]; ++i )
-        if ( market[i] < 'A' || market[i] > 'Z' ) goto done;
-    for ( UINT32 i = 0; language[i]; ++i )
-        if ( !( ( language[i] >= 'A' && language[i] <= 'Z' ) || ( language[i] >= 'a' && language[i] <= 'z' ) ||
-                ( language[i] >= '0' && language[i] <= '9' ) || language[i] == '-' ) )
-            goto done;
+    UINT64 skip = 0;
+    BYTE *bytes = NULL;
+    SIZE_T length;
+    HRESULT hr = E_UNEXPECTED;
+
+    *out_count = 0;
+    if (!market || strlen(market) != 2 || !language || !language[0]) return E_UNEXPECTED;
+    for (const char *p = market; *p; ++p)
+        if (*p < 'A' || *p > 'Z') return E_UNEXPECTED;
+    for (const char *p = language; *p; ++p)
+        if (!((*p >= 'A' && *p <= 'Z') || (*p >= 'a' && *p <= 'z') ||
+              (*p >= '0' && *p <= '9') || *p == '-')) return E_UNEXPECTED;
 
     for ( ;; )
     {
@@ -179,8 +165,9 @@ static HRESULT associated_fetch( const char *request, LONG *canceled, struct ent
         snprintf( skip_text, sizeof( skip_text ), "%llu", ( unsigned long long )skip );
         if ( swprintf( path, ARRAY_SIZE( path ),
                        L"/v7/products/lookup?value=%hs&market=%hs&languages=%hs&$top=%u&$skip=%hs"
-                       L"&fieldsTemplate=StoreSDK&actionFilter=Purchase&alternateId=SellableBy",
-                       parent, market, language, (unsigned)ASSOCIATED_SERVICE_PAGE, skip_text ) < 0 )
+                       L"&fieldsTemplate=StoreSDK%ls&alternateId=SellableBy",
+                       parent, market, language, (unsigned)ASSOCIATED_SERVICE_PAGE, skip_text,
+                       for_purchase ? L"&actionFilter=Purchase" : L"" ) < 0 )
             goto done;
         free( bytes );
         bytes = NULL;
@@ -225,11 +212,18 @@ static HRESULT associated_fetch( const char *request, LONG *canceled, struct ent
          * the loop. Duplicate ids are deduped, never treated as invalid. */
         for ( UINT32 i = 0; i < big_count; ++i )
         {
+            if ( requested_count )
+            {
+                BOOL requested_match = FALSE;
+                for ( UINT32 j = 0; j < requested_count; ++j )
+                    requested_match |= !strcmp( requested[j], page[i] );
+                if (!requested_match) continue;
+            }
             BOOL duplicate = FALSE;
             for ( UINT32 j = 0; j < count; ++j )
                 duplicate |= !strcmp( page[i], storage[j] );
             if ( duplicate ) continue;
-            if ( count == ASSOCIATED_MAX_PRODUCTS )
+            if ( count == store_catalog_max_ids )
             {
                 hr = HRESULT_FROM_WIN32( ERROR_INSUFFICIENT_BUFFER );
                 goto done;
@@ -237,7 +231,7 @@ static HRESULT associated_fetch( const char *request, LONG *canceled, struct ent
             memcpy( storage[count], page[i], 13 );
             ++count;
         }
-        if ( !has_more ) break;
+        if ( !has_more || (requested_count && count == requested_count) ) break;
         skip += ASSOCIATED_SERVICE_PAGE;
     }
     if ( GetTickCount64() >= deadline )
@@ -246,10 +240,98 @@ static HRESULT associated_fetch( const char *request, LONG *canceled, struct ent
         goto done;
     }
 
+    *out_count = count;
+    hr = S_OK;
+done:
+    free( bytes );
+    return hr;
+}
+
+static HRESULT catalog_filter_app_ids( xmlNodePtr root, const char *market, const char *language, LONG *canceled )
+{
+    const char *parent = GetStoreProductId();
+    char related[store_catalog_max_ids][13];
+    char requested_ids[store_catalog_max_ids][13];
+    const char *requested[store_catalog_max_ids];
+    UINT32 related_count = 0, requested_count = 0;
+    if (!entitled_id(parent)) return E_GAME_MISSING_GAME_CONFIG;
+
+    for (xmlNodePtr node = root->children; node; node = node->next)
+    {
+        if (node->type != XML_ELEMENT_NODE || !xmlStrEqual(node->name, BAD_CAST "ProductId")) continue;
+        if (requested_count == store_catalog_max_ids) return E_INVALIDARG;
+        xmlChar *id = xmlNodeGetContent(node);
+        BOOL valid = entitled_id((const char *)id);
+        if (valid) memcpy(requested_ids[requested_count], id, 13);
+        xmlFree(id);
+        if (!valid) return E_INVALIDARG;
+        requested[requested_count] = requested_ids[requested_count];
+        ++requested_count;
+    }
+    if (requested_count)
+    {
+        HRESULT hr = associated_ids( parent, market, language, canceled, GetTickCount64() + 120000, FALSE,
+                                     related, &related_count, requested, requested_count );
+        if (FAILED(hr)) return hr;
+    }
+
+    for (xmlNodePtr node = root->children, next; node; node = next)
+    {
+        next = node->next;
+        if (node->type != XML_ELEMENT_NODE ||
+            (!xmlStrEqual(node->name, BAD_CAST "CatalogId") && !xmlStrEqual(node->name, BAD_CAST "ProductId")))
+            continue;
+        xmlChar *id = xmlNodeGetContent(node);
+        BOOL keep = id && !strcmp((const char *)id, parent);
+        for (UINT32 i = 0; id && i < related_count && !keep; ++i)
+            keep = !strcmp((const char *)id, related[i]);
+        xmlFree(id);
+        if (!keep)
+        {
+            xmlUnlinkNode(node);
+            xmlFreeNode(node);
+        }
+    }
+    return S_OK;
+}
+
+static HRESULT app_catalog_fetch( const char *request, LONG *canceled, entitled_snapshot **out )
+{
+    return catalog_fetch_filtered( request, canceled, out, catalog_filter_app_ids );
+}
+
+static HRESULT associated_fetch( const char *request, LONG *canceled, struct entitled_snapshot **out )
+{
+    xmlDocPtr doc = NULL, license_doc = NULL;
+    xmlNodePtr root, license_root;
+    char *parent = NULL, *market = NULL, *language = NULL;
+    char storage[store_catalog_max_ids][13];
+    UINT32 count = 0;
+    UINT64 kinds, expiry;
+    ULONGLONG deadline = GetTickCount64() + 120000;
+    BYTE *metadata = NULL;
+    SIZE_T metadata_length = 0;
+    HRESULT hr = E_UNEXPECTED, com = CoInitializeEx( NULL, COINIT_MULTITHREADED );
+    struct entitled_snapshot *catalog = NULL, *owned = NULL;
+    *out = NULL;
+    doc = xmlReadMemory( request, strlen( request ), NULL, NULL, XML_PARSE_NONET );
+    if ( !doc ) goto done;
+    root = xmlDocGetRootElement( doc );
+    parent = entitled_text( root, "ParentProductId" );
+    market = entitled_text( root, "Market" );
+    language = entitled_text( root, "Language" );
+    if ( !parent || !entitled_id( parent ) || strcmp( parent, GetStoreProductId() ) || !market ||
+         strlen( market ) != 2 || !language || !language[0] ||
+         FAILED( entitled_uint( root, "ProductKinds", &kinds ) ) || !kinds || ( kinds & ~31 ) )
+        goto done;
+    if ( FAILED( hr = associated_ids( parent, market, language, canceled, deadline, TRUE, storage, &count ) ) )
+        goto done;
+    hr = E_UNEXPECTED;
+
     if ( count )
     {
-        char combined[1301] = {};
-        char *metadata_ids[ASSOCIATED_MAX_PRODUCTS];
+        char combined[store_catalog_max_ids * 13 + 1] = {};
+        char *metadata_ids[store_catalog_max_ids];
         const char *purchase[] = { "Purchase" };
         WCHAR path[2048];
         for ( UINT32 i = 0; i < count; ++i )
@@ -354,7 +436,6 @@ static HRESULT associated_fetch( const char *request, LONG *canceled, struct ent
 done:
     if ( catalog ) entitled_snapshot_release( catalog );
     if ( owned ) entitled_snapshot_release( owned );
-    free( bytes );
     free( metadata );
     free( parent );
     free( market );
@@ -422,7 +503,7 @@ static HRESULT associated_begin( XStoreContextHandle store, const char *target, 
     }
     context->store = store;
     context->store_serial = serial;
-    context->page_size = page_size < ASSOCIATED_MAX_PRODUCTS ? page_size : ASSOCIATED_MAX_PRODUCTS;
+    context->page_size = page_size < store_catalog_max_ids ? page_size : store_catalog_max_ids;
     context->identity = identity;
     context->fetch = associated_fetch;
     return entitled_start( context, async, FALSE );

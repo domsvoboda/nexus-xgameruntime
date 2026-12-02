@@ -588,6 +588,7 @@
       "catalog-no-different-product-grant",
       "catalog-verified-exact-sku-owned",
       "catalog-owned-expiry-bound",
+      "winrt-catalog-ownership-expires-with-receipt",
       "catalog-kind-filter",
       "catalog-action-purchase",
       "catalog-action-missing",

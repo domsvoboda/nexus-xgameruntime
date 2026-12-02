@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <ctime>
 #include "../../src/Runtime/Configuration.h"
+#include "../../src/System/XPackage.h"
 static HANDLE bridge_started, bridge_gate, forwarded, callback_gate, worker_result;
 static std::atomic<int> public_sends{0}, bridge_calls{0}, query_calls{0};
 static std::atomic<HRESULT> worker_hr{E_PENDING};
@@ -62,8 +63,18 @@ static BOOL WINAPI FixturePublicSend(HINTERNET, LPCWSTR, DWORD, void *, DWORD, D
 #define QueryApiImpl FixtureQueryApiImpl
 #define WinHttpSendRequest FixturePublicSend
 #include "../../src/System/Store/Entitled.h"
+#include "../../src/System/Store/Catalog.h"
+#include "../../src/System/Store/AssociatedProducts.h"
+
+HRESULT xpackage_query_content_store(const char *, SIZE_T, char *) { return E_NOTIMPL; }
 #undef WinHttpSendRequest
 #include "../../src/System/Store/StoreContext.h"
+namespace nexus_store_context
+{
+// Update delivery is outside this receipt cancellation fixture.
+static HRESULT query_package_updates(const std::atomic<bool> &) { return E_NOTIMPL; }
+}
+
 
 // Observe the actual cancellation callback, then optionally hold its return to
 // prove teardown fences it even when the underlying worker has already drained.
@@ -100,8 +111,9 @@ static HRESULT FixtureFetch(const char *, LONG *, entitled_snapshot **out)
     *out = s; return S_OK;
 }
 static bool FixtureDrain(entitled_async *) { return true; }
-template<class Context> static bool FixtureDrain(Context *context, HANDLE event)
+template<class Context> static bool FixtureDrain(Context *context, HANDLE event, BOOL collection_metadata = FALSE)
 {
+    context->include_collection_data = collection_metadata;
     return DuplicateHandle(GetCurrentProcess(), event, GetCurrentProcess(), &context->drained,
                            0, FALSE, DUPLICATE_SAME_ACCESS);
 }

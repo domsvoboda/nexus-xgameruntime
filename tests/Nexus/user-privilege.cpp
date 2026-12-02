@@ -146,9 +146,21 @@ static void test_server_adapter( void )
     user.initResult = S_OK;
     /* Other token callers do not require privilege claims or change format. */
     adapter_response = "{\"Token\":\"synthetic\",\"DisplayClaims\":{\"xui\":[{\"uhs\":\"synthetic\"}]}}";
-    CHECK( "ordinary-auth-without-privileges", xsts_authorize( &user, "http://xboxlive.com", TRUE, &auth ) == S_OK &&
+    CHECK( "ordinary-auth-without-privileges", auth_xsts_authorize( &user, "http://xboxlive.com", TRUE, &auth, static_cast<XUserPrivilege>( 0 ), nullptr ) == S_OK &&
                                                    auth && !strcmp( auth, "XBL3.0 x=synthetic;synthetic" ) );
-    free( auth );
+    free( auth ); auth = nullptr;
+    std::string claims;
+    adapter_response = cases[0].response;
+    CHECK( "optional-issued-privileges", auth_xsts_authorize( &user, "http://xboxlive.com", TRUE, &auth,
+        static_cast<XUserPrivilege>(0), nullptr, false, nullptr, &claims ) == S_OK && claims == "185 254 252" );
+    free( auth ); auth = nullptr;
+    adapter_response = "{\"Token\":\"synthetic\",\"DisplayClaims\":{\"xui\":[{\"uhs\":\"synthetic\",\"xid\":\"123\"}]}}";
+    CHECK( "optional-absent-privileges", auth_xsts_authorize( &user, "http://xboxlive.com", TRUE, &auth,
+        static_cast<XUserPrivilege>(0), nullptr, false, nullptr, &claims ) == S_OK && claims.empty() );
+    free( auth ); auth = nullptr;
+    adapter_response = invalid[5];
+    CHECK( "optional-malformed-privileges-rejected", FAILED(auth_xsts_authorize( &user, "http://xboxlive.com", TRUE, &auth,
+        static_cast<XUserPrivilege>(0), nullptr, false, nullptr, &claims )) && claims.empty() && !auth );
 }
 struct fixture_user : public XUser
 {

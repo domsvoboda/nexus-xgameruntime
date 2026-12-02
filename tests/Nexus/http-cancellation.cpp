@@ -24,6 +24,8 @@ static void *tracked_realloc( void *, size_t );
 static void tracked_free( void * );
 static FARPROC WINAPI no_private_abort(HMODULE,LPCSTR) { return nullptr; }
 #define GetProcAddress no_private_abort // deterministic older-Wine cooperative fallback fixture
+static BOOL WINAPI fake_option(HINTERNET,DWORD,LPVOID,DWORD) { return TRUE; }
+#define WinHttpSetOption fake_option
 #define WinHttpCrackUrl fake_crack
 #define WinHttpOpen fake_open
 #define WinHttpConnect fake_connect
@@ -39,6 +41,7 @@ static FARPROC WINAPI no_private_abort(HMODULE,LPCSTR) { return nullptr; }
 #define free tracked_free
 #include "../../src/HttpClient.cpp"
 #undef GetProcAddress
+#undef WinHttpSetOption
 #undef WinHttpCrackUrl
 #undef WinHttpOpen
 #undef WinHttpConnect

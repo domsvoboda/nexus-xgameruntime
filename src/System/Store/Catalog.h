@@ -3,6 +3,7 @@
  * product/SKU against verified receipts; this snapshot never carries proof. */
 #include <float.h>
 #include <limits>
+#include "StoreProductIds.h"
 
 static const char catalog_identity{};
 static const char catalog_package_identity{};
@@ -370,7 +371,7 @@ static HRESULT catalog_parse ( const BYTE *bytes, SIZE_T length, const char *ids
         entitled_snapshot_release ( snapshot );
         return E_OUTOFMEMORY;
     }
-    char seen[100][13]{};
+    char seen[store_catalog_max_ids][13]{};
     for ( UINT32 i = 0; i < count; ++i )
     {
         catalog_json_ptr<IJsonObject> product;
@@ -432,7 +433,8 @@ static HRESULT catalog_parse ( const BYTE *bytes, SIZE_T length, const char *ids
     return S_OK;
 }
 
-static HRESULT catalog_join_collection ( entitled_snapshot *catalog, const entitled_snapshot *owned )
+static HRESULT catalog_join_collection ( entitled_snapshot *catalog, const entitled_snapshot *owned,
+                                         bool bound_collection_expiry = false )
 {
     if ( !owned || owned->proof_until <= (UINT64)time ( NULL ) )
         return E_ACCESSDENIED;
@@ -454,13 +456,18 @@ static HRESULT catalog_join_collection ( entitled_snapshot *catalog, const entit
                         continue;
                     sku->isInUserCollection = p->isInUserCollection = TRUE;
                     sku->collectionData = license->collectionData;
+                    if ( bound_collection_expiry )
+                        sku->collectionData.endDate = std::min<UINT64>( sku->collectionData.endDate, owned->proof_until );
                     sku->isTrial = license->isTrial;
                 }
         }
     return S_OK;
 }
 
-static HRESULT catalog_fetch ( const char *request, LONG *canceled, entitled_snapshot **out )
+using CatalogRequestFilter = HRESULT (*)( xmlNodePtr, const char *, const char *, LONG * );
+
+static HRESULT catalog_fetch_filtered ( const char *request, LONG *canceled, entitled_snapshot **out,
+                                        CatalogRequestFilter filter )
 {
     *out = NULL;
     xmlDocPtr doc = xmlReadMemory ( request, strlen ( request ), NULL, NULL, XML_PARSE_NONET );
@@ -468,13 +475,19 @@ static HRESULT catalog_fetch ( const char *request, LONG *canceled, entitled_sna
         return E_UNEXPECTED;
     xmlNodePtr root = xmlDocGetRootElement ( doc );
     char *market = entitled_text ( root, "Market" ), *language = entitled_text ( root, "Language" );
-    char *ids[100]{}, *filters[7]{};
+    char *ids[store_catalog_max_ids]{}, *filters[7]{};
     UINT32 count = 0, filter_count = 0;
     UINT64 kinds;
     HRESULT hr = E_UNEXPECTED, com = CoInitializeEx ( NULL, COINIT_MULTITHREADED );
     BYTE *bytes = NULL;
     SIZE_T length;
     entitled_snapshot *catalog = NULL, *owned = NULL;
+    if ( filter )
+    {
+        if ( !market || !language ) goto done;
+        if ( FAILED( hr = filter( root, market, language, canceled ) ) ) goto done;
+        hr = E_UNEXPECTED;
+    }
     for ( xmlNodePtr node = root->children; node; node = node->next )
     {
         if ( node->type != XML_ELEMENT_NODE )
@@ -492,8 +505,23 @@ static HRESULT catalog_fetch ( const char *request, LONG *canceled, entitled_sna
             filters[filter_count++] = (char *)xmlNodeGetContent ( node );
         }
     }
-    if ( !count || !market || !language || FAILED ( entitled_uint ( root, "ProductKinds", &kinds ) ) )
+    if ( !market || !language || FAILED ( entitled_uint ( root, "ProductKinds", &kinds ) ) )
         goto done;
+    if ( filter && !count )
+    {
+        if (!(catalog = (entitled_snapshot *)calloc( 1, sizeof(*catalog) )))
+        {
+            hr = E_OUTOFMEMORY;
+            goto done;
+        }
+        catalog->refs = 1;
+        catalog->valid_until = time( NULL ) + 60;
+        *out = catalog;
+        catalog = NULL;
+        hr = S_OK;
+        goto done;
+    }
+    if (!count) goto done;
     if ( InterlockedCompareExchange ( canceled, 0, 0 ) )
     {
         hr = E_ABORT;
@@ -501,7 +529,7 @@ static HRESULT catalog_fetch ( const char *request, LONG *canceled, entitled_sna
     }
     {
         WCHAR path[2048];
-        char combined[1301]{};
+        char combined[store_catalog_max_ids * 13 + 1]{};
         for ( UINT32 i = 0; i < count; ++i )
         {
             if ( !entitled_id ( ids[i] ) )
@@ -520,10 +548,22 @@ static HRESULT catalog_fetch ( const char *request, LONG *canceled, entitled_sna
                              &catalog );
     if ( SUCCEEDED ( hr ) && InterlockedCompareExchange ( canceled, 0, 0 ) )
         hr = E_ABORT;
-    if ( SUCCEEDED ( hr ) )
+    if ( SUCCEEDED ( hr ) && filter )
+    {
+        xmlChar *filtered_request = NULL;
+        int length;
+        xmlDocDumpMemory( doc, &filtered_request, &length );
+        if (!filtered_request) hr = E_OUTOFMEMORY;
+        else
+        {
+            hr = entitled_fetch( (const char *)filtered_request, canceled, &owned, TRUE, TRUE );
+            xmlFree( filtered_request );
+        }
+    }
+    else if ( SUCCEEDED ( hr ) )
         hr = entitled_fetch ( request, canceled, &owned, TRUE );
     if ( SUCCEEDED ( hr ) )
-        hr = catalog_join_collection ( catalog, owned );
+        hr = catalog_join_collection ( catalog, owned, filter != nullptr );
     if ( SUCCEEDED ( hr ) )
     {
         *out = catalog;
@@ -547,12 +587,18 @@ done:
     return hr;
 }
 
+static HRESULT catalog_fetch( const char *request, LONG *canceled, entitled_snapshot **out )
+{
+    return catalog_fetch_filtered( request, canceled, out, nullptr );
+}
+
 static HRESULT catalog_begin ( XStoreContextHandle store, UINT32 kinds, const char **ids, SIZE_T count,
                                const char **filters, SIZE_T filters_count, XAsyncBlock *async,
-                               const void *identity = &catalog_identity )
+                               const void *identity = &catalog_identity, HANDLE drained = nullptr,
+                               decltype(&catalog_fetch) fetch = catalog_fetch )
 {
     UINT64 xuid, serial;
-    if ( !async || !kinds || ( kinds & ~31 ) || !ids || !count || count > 100 || filters_count > 7 ||
+    if ( !async || !kinds || ( kinds & ~31 ) || !ids || !count || count > store_catalog_max_ids || filters_count > 7 ||
          ( filters_count && !filters ) )
         return E_INVALIDARG;
     const char *actions[] = { "Purchase", "License", "Fulfill", "Browse", "Curate", "Details", "Redeem" };
@@ -623,10 +669,10 @@ static HRESULT catalog_begin ( XStoreContextHandle store, UINT32 kinds, const ch
     }
     context->store = store;
     context->store_serial = serial;
-    context->page_size = 100;
+    context->page_size = store_catalog_max_ids;
     context->identity = identity;
-    context->fetch = catalog_fetch;
-    return entitled_start ( context, async, FALSE );
+    context->fetch = fetch;
+    return entitled_start ( context, async, FALSE, drained );
 }
 
 static HRESULT catalog_result ( XAsyncBlock *async, XStoreProductQueryHandle *out,

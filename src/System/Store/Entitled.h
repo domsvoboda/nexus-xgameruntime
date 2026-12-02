@@ -146,6 +146,7 @@ struct entitled_snapshot
     UINT32 count;
     UINT64 valid_until;
     UINT64 proof_until; /* Only set after actual signed-receipt verification. */
+    BOOL receipt_lacks_parent_license; /* Signed inventory, before catalog filtering. */
     XStoreProduct *products;
 };
 struct entitled_page
@@ -500,7 +501,7 @@ struct entitled_async
     LONG begin_active;
     DWORD begin_thread;
     BOOL game;
-    BOOL include_collection_data;
+    BOOL include_collection_data, legacy_license;
     XStoreContextHandle store;
     UINT64 store_serial, refresh;
     /* Operation-owned current-game parent identity. A game may close its Store
@@ -549,10 +550,10 @@ static DWORD WINAPI entitled_worker( void *arg )
     if ( !InterlockedCompareExchange( &context->canceled, 0, 0 ) )
         hr = context->fetch ? context->fetch( context->request, &context->canceled, &snapshot )
                             : entitled_fetch( context->request, &context->canceled, &snapshot,
-                                              context->include_collection_data );
+                                              context->include_collection_data, context->legacy_license );
     if ( SUCCEEDED( hr ) )
     {
-        if ( !context->fetch && !InterlockedCompareExchange( &context->canceled, 0, 0 ) )
+        if ( !context->fetch && !context->legacy_license && !InterlockedCompareExchange( &context->canceled, 0, 0 ) )
             game_license_observe( context->store_serial, context->refresh, snapshot );
         if ( !( context->page = static_cast<std::remove_reference_t<decltype( context->page )>>(
                     calloc( 1, sizeof( *context->page ) ) ) ) )
@@ -636,7 +637,7 @@ static HRESULT WINAPI entitled_provider( XAsyncOp op, const XAsyncProviderData *
                 return E_INVALIDARG;
             if ( !context->game_parent[0] ) return E_INVALIDARG;
             return game_license_from_snapshot( context->page->snapshot, context->game_parent,
-                                               static_cast<XStoreGameLicense *>( data->buffer ) );
+                                               static_cast<XStoreGameLicense *>( data->buffer ), context->legacy_license );
         }
         if ( !data->buffer || data->bufferSize < sizeof( void * ) || !context->page ) return E_INVALIDARG;
         if ( !entitled_page_valid( context->page ) ) return E_ACCESSDENIED;
@@ -660,9 +661,17 @@ static HRESULT WINAPI entitled_provider( XAsyncOp op, const XAsyncProviderData *
     return S_OK;
 }
 
-static HRESULT entitled_start( struct entitled_async *context, XAsyncBlock *async, BOOL next )
+static HRESULT entitled_start( struct entitled_async *context, XAsyncBlock *async, BOOL next, HANDLE drained = nullptr )
 {
     HRESULT hr;
+    if ( drained && !DuplicateHandle( GetCurrentProcess(), drained, GetCurrentProcess(), &context->drained,
+                                      0, FALSE, DUPLICATE_SAME_ACCESS ) )
+    {
+        hr = HRESULT_FROM_WIN32( GetLastError() );
+        free( context->request );
+        free( context );
+        return hr;
+    }
     context->refs = 1;
     if ( FAILED( hr = QueryApiImpl( CLSID_XThreadingImpl, IID_IXThreadingImpl, ( void ** )&context->threading ) ) )
     {
@@ -694,7 +703,7 @@ static HRESULT entitled_start( struct entitled_async *context, XAsyncBlock *asyn
 
 static HRESULT entitled_begin( XStoreContextHandle store, UINT32 kinds, UINT32 page_size, XAsyncBlock *async,
                                BOOL game = FALSE, BOOL current_only = FALSE, HANDLE drained = nullptr,
-                               BOOL include_collection_data = FALSE )
+                               BOOL include_collection_data = FALSE, BOOL legacy_license = FALSE )
 {
     struct entitled_async *context;
     xmlDocPtr doc;
@@ -750,21 +759,20 @@ static HRESULT entitled_begin( XStoreContextHandle store, UINT32 kinds, UINT32 p
         free( context );
         return E_OUTOFMEMORY;
     }
-    if ( drained && !DuplicateHandle( GetCurrentProcess(), drained, GetCurrentProcess(), &context->drained,
-                                      0, FALSE, DUPLICATE_SAME_ACCESS ) )
-    {
-        hr = HRESULT_FROM_WIN32( GetLastError() );
-        free( context->request );
-        free( context );
-        return hr;
-    }
     context->store_serial = serial;
     context->store = store;
     context->game = game;
     if ( game ) memcpy( context->game_parent, GetStoreProductId(), sizeof( context->game_parent ) );
     context->include_collection_data = include_collection_data;
+    context->legacy_license = legacy_license;
     context->refresh = InterlockedIncrement64( &entitled_next_refresh );
-    return entitled_start( context, async, FALSE );
+    return entitled_start( context, async, FALSE, drained );
+}
+
+static HRESULT entitled_begin_legacy_license( XStoreContextHandle store, XAsyncBlock *async, HANDLE drained )
+{
+    return entitled_begin( store, static_cast<UINT32>( XStoreProductKind::Game ), ENTITLED_MAX_PRODUCTS,
+                           async, TRUE, TRUE, drained, FALSE, TRUE );
 }
 
 static HRESULT entitled_result( XAsyncBlock *async, XStoreProductQueryHandle *out, BOOL next )

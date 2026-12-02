@@ -461,7 +461,7 @@ done:
 }
 
 static HRESULT receipt_metadata_parse( struct receipt_license *license, UINT32 kinds, const BYTE *bytes, SIZE_T size,
-                                       xmlNodePtr root )
+                                       xmlNodePtr root, BOOL skip_unlisted_skus = FALSE )
 {
     IJsonObject *document = NULL, *product = NULL, *localized = NULL, *entry = NULL, *sku = NULL, *properties = NULL,
                 *product_properties = NULL;
@@ -469,6 +469,7 @@ static HRESULT receipt_metadata_parse( struct receipt_license *license, UINT32 k
     char *id = NULL, *type = NULL, *title = NULL, *lang = NULL, *sku_id = NULL, *offer = NULL;
     UINT32 kind = 0, count, i;
     boolean trial = FALSE;
+    BOOL valid_sku_list = TRUE;
     xmlNodePtr node, sku_node;
     char kind_text[8], expiry_text[32], acquired_text[32], start_text[32];
     HRESULT hr = E_UNEXPECTED;
@@ -519,6 +520,7 @@ static HRESULT receipt_metadata_parse( struct receipt_license *license, UINT32 k
         if ( FAILED( ( skus )->GetObjectAt( i, &entry ) ) ) goto done;
         if ( FAILED( receipt_get_object( entry, L"Sku", &sku ) ) ) goto done;
         sku_id = receipt_string( sku, L"SkuId", 4 );
+        if ( !entitled_sku_id( sku_id ) ) valid_sku_list = FALSE;
         if ( sku_id && !strcmp( sku_id, license->sku ) ) break;
         free( sku_id );
         sku_id = NULL;
@@ -528,7 +530,14 @@ static HRESULT receipt_metadata_parse( struct receipt_license *license, UINT32 k
         entry = NULL;
     }
     hr = E_UNEXPECTED;
-    if ( !sku || !sku_id || strcmp( sku_id, license->sku ) ) goto done;
+    if ( i == count )
+    {
+        /* The public catalog can omit a SKU that still appears in the signed
+         * receipt. Current-game lookup can consider other owned SKUs, but
+         * the unlisted SKU itself provides no usable license projection. */
+        if ( skip_unlisted_skus && valid_sku_list ) hr = S_FALSE;
+        goto done;
+    }
     {
         if ( FAILED( receipt_get_object( sku, L"Properties", &properties ) ) ) goto done;
         /* Unknown trial state must not be advertised as a full SKU. */
@@ -628,7 +637,7 @@ static HRESULT receipt_metadata_fetch( const char *id, const char *market, const
 // original SKU/error order; changing products evicts before the next fetch.
 static HRESULT receipt_metadata_rows( struct receipt_license *licenses, UINT32 license_count, UINT32 kinds,
                                       const char *market, const char *language, xmlNodePtr response_root,
-                                      LONG *canceled, ULONGLONG deadline )
+                                      LONG *canceled, ULONGLONG deadline, BOOL skip_unlisted_skus = FALSE )
 {
     BYTE *bytes = nullptr;
     SIZE_T size = 0;
@@ -644,7 +653,8 @@ static HRESULT receipt_metadata_rows( struct receipt_license *licenses, UINT32 l
             hr = receipt_metadata_fetch( licenses[i].id, market, language, &bytes, &size );
             if ( SUCCEEDED( hr ) ) memcpy( previous, licenses[i].id, sizeof( previous ) );
         }
-        if ( SUCCEEDED( hr ) ) hr = receipt_metadata_parse( &licenses[i], kinds, bytes, size, response_root );
+        if ( SUCCEEDED( hr ) )
+            hr = receipt_metadata_parse( &licenses[i], kinds, bytes, size, response_root, skip_unlisted_skus );
         xodus_store_license_note( "store-entitled-metadata", hr );
         if ( FAILED( hr ) ) break;
     }
@@ -653,7 +663,7 @@ static HRESULT receipt_metadata_rows( struct receipt_license *licenses, UINT32 l
 }
 
 static HRESULT entitled_fetch( const char *request, LONG *canceled, struct entitled_snapshot **out,
-                               BOOL include_collection_data = FALSE )
+                               BOOL include_collection_data = FALSE, BOOL skip_unlisted_skus = FALSE )
 {
     xmlDocPtr doc = NULL, result = NULL;
     xmlNodePtr root, node, response_root;
@@ -754,7 +764,8 @@ static HRESULT entitled_fetch( const char *request, LONG *canceled, struct entit
     }
     xmlDocSetRootElement( result, response_root );
     xmlNewTextChild( response_root, NULL, BAD_CAST "HResult", BAD_CAST "0" );
-    hr = receipt_metadata_rows( licenses, license_count, kinds, market, language, response_root, canceled, deadline );
+    hr = receipt_metadata_rows( licenses, license_count, kinds, market, language, response_root, canceled, deadline,
+                               skip_unlisted_skus );
     if ( FAILED( hr ) ) goto done;
     proof_until = expiry;
     if ( expiry > ( UINT64 )time( NULL ) + 60 ) expiry = ( UINT64 )time( NULL ) + 60;
@@ -771,7 +782,12 @@ static HRESULT entitled_fetch( const char *request, LONG *canceled, struct entit
         }
         hr = size <= 60000 ? entitled_parse( ( char * )bytes, size, out )
                            : HRESULT_FROM_WIN32( ERROR_INSUFFICIENT_BUFFER );
-        if ( SUCCEEDED( hr ) ) ( *out )->proof_until = proof_until;
+        if ( SUCCEEDED( hr ) )
+        {
+            ( *out )->proof_until = proof_until;
+            ( *out )->receipt_lacks_parent_license = std::none_of( licenses, licenses + license_count,
+                [&]( const receipt_license &license ) { return !strcmp( license.id, ids[0] ); } );
+        }
         xmlFree( bytes );
     }
 done:

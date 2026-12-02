@@ -21,6 +21,8 @@ target_sources(xgameruntime-impl PRIVATE
         System/XGameProtocol.cpp
         System/XGameStreaming.cpp
         System/XGameUi.cpp
+        System/Ui/Popups.cpp
+        Runtime/WinrtActivation.cpp
         System/GameInvite/Bridge.cpp
         System/GameInvite/Events.cpp
         System/GameInvite/Network.cpp
@@ -32,6 +34,8 @@ target_sources(xgameruntime-impl PRIVATE
         System/XPackage.cpp
         System/XGameSave.cpp
         System/XUser.cpp
+        System/User/AuthSession.cpp
+        System/User/PrivateAuth.cpp
         System/User/Presence.cpp
         HttpClient.cpp
         System/XThreading.cpp
@@ -50,7 +54,7 @@ target_sources(xgameruntime-impl PRIVATE
         System/Threading/QueueHandles.cpp )
 
 target_link_libraries( xgameruntime-impl PRIVATE
-        xgameruntime-common nexus-xml2 shell32 bcrypt advapi32 crypt32 runtimeobject ole32 winhttp wininet ws2_32 iphlpapi )
+        xgameruntime-common nexus-xml2 user32 gdi32 shell32 bcrypt advapi32 crypt32 runtimeobject ole32 winhttp wininet ws2_32 iphlpapi )
 
 target_include_directories(xgameruntime-impl
         PUBLIC

@@ -89,11 +89,39 @@ public:
         changed.notify_all();
     }
 
+    // Only after the caller has validated the same account/context and copied
+    // the proof key. Entries remain independently owned and retain their original
+    // wall/tick age; cloning must never renew a token's cache lifetime.
+    HRESULT CopyFreshTo( AuthorizationCache &target, AuthorizationClock::Time now ) noexcept
+    {
+        if ( &target == this ) return S_OK;
+        try
+        {
+            std::scoped_lock lock( mutex, target.mutex );
+            if ( !target.entries.empty() ) return E_UNEXPECTED;
+            std::vector<std::shared_ptr<Entry>> copied;
+            UINT64 used = target.sequence;
+            for ( const auto &entry : entries )
+            {
+                if ( !Fresh( *entry, now ) || entry->token.empty() ) continue;
+                auto copy = std::make_shared<Entry>( *entry );
+                copy->used = ++used;
+                copied.push_back( std::move( copy ) );
+            }
+            target.entries = std::move( copied );
+            target.sequence = used;
+            return S_OK;
+        }
+        catch ( const std::bad_alloc & ) { return E_OUTOFMEMORY; }
+        catch ( ... ) { return E_FAIL; }
+    }
+
     template<typename Fetch, typename Clock = AuthorizationClock>
     HRESULT Get( const char *audience, bool force, const std::atomic<bool> &cancelled, Fetch fetch,
-                 std::string &token, Clock clock = {} ) noexcept
+                 std::string &token, Clock clock = {}, UINT64 *expiresOut = nullptr ) noexcept
     {
         token.clear();
+        if ( expiresOut ) *expiresOut = 0;
         try
         {
             std::unique_lock<std::mutex> lock( mutex );
@@ -122,13 +150,14 @@ public:
                     if ( cancelled || entry->invalid ) return E_ABORT;
                     if ( SUCCEEDED( entry->result ) && entry->expires && !Fresh( *entry, clock() ) )
                         return HRESULT_FROM_WIN32( ERROR_RETRY );
-                    if ( SUCCEEDED( entry->result ) ) token = entry->token;
+                    if ( SUCCEEDED( entry->result ) ) { token = entry->token; if ( expiresOut ) *expiresOut = entry->expires; }
                     return entry->result;
                 }
                 if ( Fresh( *entry, clock() ) )
                 {
                     entry->used = ++sequence;
                     token = entry->token;
+                    if ( expiresOut ) *expiresOut = entry->expires;
                     return S_OK;
                 }
                 entries.erase( found );
@@ -150,6 +179,7 @@ public:
                 lock.lock();
                 if ( cancelled || started != generation ) { token.clear(); return E_ABORT; }
                 if ( FAILED( hr ) ) token.clear();
+                else if ( expiresOut ) *expiresOut = expires;
                 return hr;
             }
             auto entry = std::make_shared<Entry>();
@@ -169,7 +199,7 @@ public:
             if ( !Fresh( *entry, now ) || entry->token.size() > 1024 * 1024 )
                 entries.erase( std::remove( entries.begin(), entries.end(), entry ), entries.end() );
             changed.notify_all();
-            if ( SUCCEEDED( hr ) ) token = entry->token;
+            if ( SUCCEEDED( hr ) ) { token = entry->token; if ( expiresOut ) *expiresOut = entry->expires; }
             return hr;
         }
         catch ( const std::bad_alloc & ) { return E_OUTOFMEMORY; }
