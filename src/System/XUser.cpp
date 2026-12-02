@@ -23,6 +23,7 @@
 #include "User/Presence.h"
 #include "User/OfflineIdentity.h"
 #include "../Runtime/Configuration.h"
+#include "../Runtime/LegacyStoreIdentity.h"
 #include "../Runtime/TitleIdentityDiagnostics.h"
 #include "Store/CollectionMetadata.h"
 #include <afunix.h>
@@ -43,7 +44,8 @@ static const char *GetMsaAppId()
 static const char *GetStoreId()
 {
     const auto *config = nexus::GetGameConfiguration();
-    return config && !config->storeId.empty() ? config->storeId.c_str() : nullptr;
+    if ( !config ) return legacy_store_product_id();
+    return !config->storeId.empty() ? config->storeId.c_str() : nullptr;
 }
 
 static BOOLEAN GetFullTrust()

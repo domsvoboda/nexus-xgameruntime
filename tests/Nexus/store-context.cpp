@@ -75,8 +75,8 @@ int main()
     CHECK(ctx->GetAppLicenseAsync(nullptr)==E_POINTER);
     CHECK(ctx->get_User(nullptr)==E_POINTER);
     INT64 event=99;
-    CHECK(ctx->add_OfflineLicensesChanged(nullptr,&event)==E_NOTIMPL && event==0);
-    CHECK(ctx->remove_OfflineLicensesChanged(99)==E_NOTIMPL);
+    CHECK(ctx->add_OfflineLicensesChanged(nullptr,&event)==E_POINTER && event==0);
+    CHECK(ctx->remove_OfflineLicensesChanged(99)==S_OK);
     CHECK(ctx->QueryInterface(IID_IUnknown,nullptr)==E_POINTER);
     AppLicense empty({});
     boolean active=true;
