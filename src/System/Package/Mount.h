@@ -192,7 +192,7 @@ static BOOL package_mount_excluded( const std::vector<std::wstring> &parts, cons
 }
 
 static HRESULT package_mount_collect( const WCHAR *root, xmlNodePtr node, UINT depth, package_mount_plan &plan,
-                                      enum content_layout_coordinate coordinate )
+                                      enum content_layout_coordinate coordinate, const content_layout_hint &hint )
 {
     if ( depth > 16 )
         return HRESULT_FROM_WIN32( ERROR_MORE_DATA );
@@ -208,7 +208,7 @@ static HRESULT package_mount_collect( const WCHAR *root, xmlNodePtr node, UINT d
             std::unique_ptr<xmlChar, xmlFreeFunc> exclude( xmlGetProp( node, BAD_CAST "Exclude" ), xmlFree );
             std::vector<std::wstring> exclude_parts;
             std::wstring source_relative, destination_relative, include_directory, directory;
-            if ( ++plan.groups > 256 )
+            if ( ++plan.groups > CONTENT_LAYOUT_MAX_GROUPS )
                 return HRESULT_FROM_WIN32( ERROR_MORE_DATA );
             /* A producer may emit the optional attribute with an empty value.
              * The launcher treats absent or empty Exclude as no exclusions. */
@@ -255,60 +255,63 @@ static HRESULT package_mount_collect( const WCHAR *root, xmlNodePtr node, UINT d
                     source_relative += L'\\';
                 source_relative += include_directory;
             }
-            WCHAR wide_pattern[MAX_PATH];
-            if ( !*pattern || strchr( pattern, '%' ) ||
-                 !MultiByteToWideChar( CP_UTF8, MB_ERR_INVALID_CHARS, pattern, -1, wide_pattern, MAX_PATH ) ||
-                 !package_mount_directory( root, source_relative, directory ) )
-                return E_INVALIDARG;
-            std::wstring search = directory + L"\\" + wide_pattern;
-            if ( search.size() >= MAX_PATH )
-                return E_INVALIDARG;
-            WIN32_FIND_DATAW found;
-            package_mount_find find;
-            find.value = FindFirstFileW( search.c_str(), &found );
-            if ( find.value == INVALID_HANDLE_VALUE )
-                return HRESULT_FROM_WIN32( GetLastError() );
-            BOOL any = FALSE;
-            do
+            if ( !content_skip_layout_group( hint, plan.groups - 1, node, pattern, last != nullptr ) )
             {
-                if ( found.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY )
-                    continue;
-                if ( found.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT )
-                    return E_ACCESSDENIED;
-                if ( !exclude_parts.empty() &&
-                     package_mount_excluded( exclude_parts, include_directory, found.cFileName ) )
-                    continue;
-                std::wstring target = destination_relative;
-                if ( !target.empty() )
-                    target += L'\\';
-                target += found.cFileName;
-                std::wstring path = directory + L"\\" + found.cFileName;
-                if ( target.size() >= MAX_PATH || path.size() >= MAX_PATH )
+                WCHAR wide_pattern[MAX_PATH];
+                if ( !*pattern || strchr( pattern, '%' ) ||
+                     !MultiByteToWideChar( CP_UTF8, MB_ERR_INVALID_CHARS, pattern, -1, wide_pattern, MAX_PATH ) ||
+                     !package_mount_directory( root, source_relative, directory ) )
                     return E_INVALIDARG;
-                UINT64 size = ( ( UINT64 )found.nFileSizeHigh << 32 ) | found.nFileSizeLow;
-                auto previous = plan.destinations.find( target );
-                if ( previous != plan.destinations.end() )
+                std::wstring search = directory + L"\\" + wide_pattern;
+                if ( search.size() >= MAX_PATH )
+                    return E_INVALIDARG;
+                WIN32_FIND_DATAW found;
+                package_mount_find find;
+                find.value = FindFirstFileW( search.c_str(), &found );
+                if ( find.value == INVALID_HANDLE_VALUE )
+                    return HRESULT_FROM_WIN32( GetLastError() );
+                BOOL any = FALSE;
+                do
                 {
-                    const auto &file = plan.files[previous->second];
-                    if ( file.source != path || file.bytes != size )
-                        return HRESULT_FROM_WIN32( ERROR_INVALID_DATA );
-                }
-                else
-                {
-                    if ( plan.files.size() == 65536 || UINT64_MAX - plan.bytes < size )
-                        return HRESULT_FROM_WIN32( ERROR_MORE_DATA );
-                    plan.destinations.emplace( target, plan.files.size() );
-                    plan.files.push_back( { path, target, size } );
-                    plan.bytes += size;
-                }
-                any = TRUE;
-            } while ( FindNextFileW( find.value, &found ) );
-            if ( GetLastError() != ERROR_NO_MORE_FILES )
-                return HRESULT_FROM_WIN32( GetLastError() );
-            if ( !any )
-                return HRESULT_FROM_WIN32( ERROR_FILE_NOT_FOUND );
+                    if ( found.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY )
+                        continue;
+                    if ( found.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT )
+                        return E_ACCESSDENIED;
+                    if ( !exclude_parts.empty() &&
+                         package_mount_excluded( exclude_parts, include_directory, found.cFileName ) )
+                        continue;
+                    std::wstring target = destination_relative;
+                    if ( !target.empty() )
+                        target += L'\\';
+                    target += found.cFileName;
+                    std::wstring path = directory + L"\\" + found.cFileName;
+                    if ( target.size() >= MAX_PATH || path.size() >= MAX_PATH )
+                        return E_INVALIDARG;
+                    UINT64 size = ( ( UINT64 )found.nFileSizeHigh << 32 ) | found.nFileSizeLow;
+                    auto previous = plan.destinations.find( target );
+                    if ( previous != plan.destinations.end() )
+                    {
+                        const auto &file = plan.files[previous->second];
+                        if ( file.source != path || file.bytes != size )
+                            return HRESULT_FROM_WIN32( ERROR_INVALID_DATA );
+                    }
+                    else
+                    {
+                        if ( plan.files.size() == 65536 || UINT64_MAX - plan.bytes < size )
+                            return HRESULT_FROM_WIN32( ERROR_MORE_DATA );
+                        plan.destinations.emplace( target, plan.files.size() );
+                        plan.files.push_back( { path, target, size } );
+                        plan.bytes += size;
+                    }
+                    any = TRUE;
+                } while ( FindNextFileW( find.value, &found ) );
+                if ( GetLastError() != ERROR_NO_MORE_FILES )
+                    return HRESULT_FROM_WIN32( GetLastError() );
+                if ( !any )
+                    return HRESULT_FROM_WIN32( ERROR_FILE_NOT_FOUND );
+            }
         }
-        HRESULT hr = package_mount_collect( root, node->children, depth + 1, plan, coordinate );
+        HRESULT hr = package_mount_collect( root, node->children, depth + 1, plan, coordinate, hint );
         if ( FAILED( hr ) )
             return hr;
     }
@@ -334,7 +337,9 @@ static HRESULT package_mount_read_plan( const content_package &package, package_
         return HRESULT_FROM_WIN32( ERROR_INVALID_DATA );
     if ( GetLastError() != ERROR_NO_MORE_FILES )
         return HRESULT_FROM_WIN32( GetLastError() );
-    std::unique_ptr<xmlDoc, decltype( &xmlFreeDoc )> document( content_read_xml( file ), &xmlFreeDoc );
+    content_layout_hint hint;
+    std::unique_ptr<xmlDoc, decltype( &xmlFreeDoc )> document( content_read_layout( package.path, file, &hint ),
+                                                           &xmlFreeDoc );
     xmlNodePtr root = document ? xmlDocGetRootElement( document.get() ) : NULL;
     if ( !root || strcmp( ( char * )root->name, "Package" ) )
         return E_INVALIDARG;
@@ -342,9 +347,9 @@ static HRESULT package_mount_read_plan( const content_package &package, package_
     {
         enum content_layout_coordinate coordinate;
         UINT groups = 0;
-        if ( !content_layout_coordinate( package.path, root->children, &coordinate, &groups ) )
+        if ( !content_layout_coordinate( package.path, root->children, &coordinate, &groups, hint ) )
             return E_INVALIDARG;
-        HRESULT hr = package_mount_collect( package.path, root->children, 0, plan, coordinate );
+        HRESULT hr = package_mount_collect( package.path, root->children, 0, plan, coordinate, hint );
         return FAILED( hr ) ? hr : plan.groups && !plan.files.empty() ? S_OK : E_INVALIDARG;
     }
     catch ( const std::bad_alloc & )

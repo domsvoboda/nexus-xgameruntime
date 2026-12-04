@@ -61,11 +61,11 @@ test('content discovery prefers the deployed destination coordinate and validate
     assert.match(content,/A downloaded tree can be deployed at its declared destination or still hold/);
     assert.match(content,/enum content_layout_coordinate[\s\S]*CONTENT_LAYOUT_SOURCE = 0[\s\S]*CONTENT_LAYOUT_DESTINATION = 1/);
     const declared=content.indexOf('content_layout_declarations( node, 0, &declared )');
-    const destination=content.indexOf('CONTENT_LAYOUT_DESTINATION ) && visited');
-    const source=content.indexOf('CONTENT_LAYOUT_SOURCE ) && visited');
+    const destination=content.indexOf('auto selected = hint.recorded ? hint.coordinate : CONTENT_LAYOUT_DESTINATION');
+    const source=content.indexOf('content_layout_files( root, node, 0, &visited, CONTENT_LAYOUT_SOURCE, hint )');
     assert.ok(declared>0&&declared<destination&&destination<source);
     assert.match(content,/content_package_relative/);
-    assert.match(content,/content_layout_coordinate\( package->path, root->children, &coordinate, &groups \) && groups/);
+    assert.match(content,/content_layout_coordinate\( package->path, root->children, &coordinate, &groups, hint \) && groups/);
     assert.ok(content.includes("if ( !*p || *p == '/' || *p == '\\\\' || strchr( p, ':' ) ) return FALSE;"));
     assert.ok(content.includes("if ( text[length - 1] == '.' || text[length - 1] == ' ' ) return FALSE;"));
     assert.ok(content.includes(`c == ':' || c == '*' || c == '?' || c == '"' || c == '<' || c == '>' || c == '|'`));
@@ -74,7 +74,7 @@ test('content discovery prefers the deployed destination coordinate and validate
     assert.ok(mount.includes('wcschr( L":*?\\"<>|", c )'));
     assert.match(content,/else if \( xmlHasProp\( node, \( xmlChar \* \)"SourcePath" \)[\s\S]{0,400}content_layout_location\( node, "SourcePath"/);
     assert.match(content,/\( attributes & FILE_ATTRIBUTE_REPARSE_POINT \)[\s\S]{0,40}return FALSE;/);
-    assert.match(mount,/content_layout_coordinate\( package\.path, root->children, &coordinate, &groups \)/);
+    assert.match(mount,/content_layout_coordinate\( package\.path, root->children, &coordinate, &groups, hint \)/);
     assert.match(mount,/content_directory\( root, relative\.c_str\(\), path \)/);
     assert.match(mount,/coordinate == CONTENT_LAYOUT_DESTINATION[\s\S]{0,400}source_relative = destination_relative/);
     assert.match(mount,/else if \( content_text\( node, "SourcePath", source, sizeof\( source \) \) \)[\s\S]{0,400}package_mount_relative\( source, TRUE, destination_relative \)/);
