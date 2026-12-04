@@ -550,7 +550,8 @@ static DWORD WINAPI entitled_worker( void *arg )
     if ( !InterlockedCompareExchange( &context->canceled, 0, 0 ) )
         hr = context->fetch ? context->fetch( context->request, &context->canceled, &snapshot )
                             : entitled_fetch( context->request, &context->canceled, &snapshot,
-                                              context->include_collection_data, context->legacy_license );
+                                              { .include_collection_data = !!context->include_collection_data,
+                                                .skip_unlisted_skus = !!context->legacy_license } );
     if ( SUCCEEDED( hr ) )
     {
         if ( !context->fetch && !context->legacy_license && !InterlockedCompareExchange( &context->canceled, 0, 0 ) )
