@@ -26,16 +26,21 @@
 #include "winhttp.h"
 #include "wincrypt.h"
 
+/* No platform-managed port preference is available. Port 0 allows a subsequent
+ * bind to choose an available port without assuming a NAT mapping. */
+static HRESULT query_preferred_local_udp_port( UINT16 *port )
+{
+    if ( !port ) return E_INVALIDARG;
+    *port = 0;
+    return S_OK;
+}
+
 HRESULT WINAPI
 XNetworkingImpl::XNetworkingQueryPreferredLocalUdpMultiplayerPort( UINT16 *preferredLocalUdpMultiplayerPort )
 {
-    ( void )0;
-    return E_NOTIMPL;
+    return query_preferred_local_udp_port( preferredLocalUdpMultiplayerPort );
 }
 
-/* The platform has no actual port preference on this runtime; completing
- * with 0 lets the caller's socket bind choose freely, which is what native
- * GDK reports when no preference applies. */
 static HRESULT WINAPI XNetworkingPreferredPortProvider( XAsyncOp op, const XAsyncProviderData *data )
 {
     IXThreadingImpl *threading;
@@ -55,10 +60,7 @@ static HRESULT WINAPI XNetworkingPreferredPortProvider( XAsyncOp op, const XAsyn
         if ( !data->buffer || data->bufferSize < sizeof( UINT16 ) )
             hr = HRESULT_FROM_WIN32( ERROR_INSUFFICIENT_BUFFER );
         else
-        {
-            *( UINT16 * )data->buffer = 0;
-            hr = S_OK;
-        }
+            hr = query_preferred_local_udp_port( static_cast<UINT16 *>( data->buffer ) );
         break;
     default:
         hr = S_OK;
