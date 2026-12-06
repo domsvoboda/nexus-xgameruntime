@@ -2,11 +2,15 @@
  * Enumerate real extracted content packages, not catalog or license entries.
  * Installation metadata is not evidence of ownership. Store licensing remains
  * independent. Shared by the C++ package provider. */
+#include <bcrypt.h>
 #include <libxml/parser.h>
 #include <libxml/tree.h>
 #include "../../Runtime/DlcDiagnostics.h"
 
 #define CONTENT_MAX_PACKAGES 128
+#define CONTENT_MAX_ROOTS 64
+#define CONTENT_LAYOUT_MAX_GROUPS 256
+#define CONTENT_LAYOUT_DIGEST_BYTES 32
 #define CONTENT_MAX_DIRECTORIES 512
 #define CONTENT_MAX_IDS 256
 #define CONTENT_XML_LIMIT ( 1024 * 1024 )
@@ -46,14 +50,14 @@ static xmlNodePtr content_child( xmlNodePtr parent, const char *name )
     return result;
 }
 
-static BOOL content_text( xmlNodePtr node, const char *attribute, char *out, SIZE_T size )
+static BOOL content_text( xmlNodePtr node, const char *attribute, char *out, SIZE_T size, BOOL allow_empty = FALSE )
 {
     xmlChar *value;
     BOOL ok;
     out[0] = 0;
     if ( !node ) return FALSE;
     value = attribute ? xmlGetProp( node, ( xmlChar * )attribute ) : xmlNodeGetContent( node );
-    ok = value && value[0] && strlen( ( char * )value ) < size;
+    ok = value && ( allow_empty || value[0] ) && strlen( ( char * )value ) < size;
     if ( ok ) strcpy( out, ( char * )value );
     xmlFree( value );
     return ok;
@@ -115,7 +119,8 @@ static BOOL content_join( const WCHAR *root, const WCHAR *name, WCHAR *out )
 /* The byte bound is explicit so a caller can name a larger fixed limit; the
  * default stays CONTENT_XML_LIMIT. Sharing, allocation and parse policy are
  * identical for every bound. */
-static xmlDocPtr content_read_xml( const WCHAR *path, UINT64 limit = CONTENT_XML_LIMIT )
+static xmlDocPtr content_read_xml( const WCHAR *path, UINT64 limit = CONTENT_XML_LIMIT,
+                                   const BYTE *expected_digest = nullptr, bool *digest_matches = nullptr )
 {
     HANDLE file;
     LARGE_INTEGER size;
@@ -133,6 +138,18 @@ static xmlDocPtr content_read_xml( const WCHAR *path, UINT64 limit = CONTENT_XML
     }
     if ( ReadFile( file, bytes, size.QuadPart, &read, NULL ) && read == size.QuadPart )
     {
+        if ( expected_digest && digest_matches )
+        {
+            BCRYPT_ALG_HANDLE algorithm;
+            BYTE digest[CONTENT_LAYOUT_DIGEST_BYTES];
+            if ( !BCryptOpenAlgorithmProvider( &algorithm, BCRYPT_SHA256_ALGORITHM, nullptr, 0 ) )
+            {
+                *digest_matches = !BCryptHash( algorithm, nullptr, 0, reinterpret_cast<BYTE *>( bytes ), read,
+                                               digest, sizeof( digest ) ) &&
+                                  !memcmp( digest, expected_digest, sizeof( digest ) );
+                BCryptCloseAlgorithmProvider( algorithm, 0 );
+            }
+        }
         doc = xmlReadMemory( bytes, read, NULL, NULL, XML_PARSE_NONET | XML_PARSE_NOERROR | XML_PARSE_NOWARNING );
         if ( doc && ( doc->intSubset || doc->extSubset ) )
         {
@@ -261,7 +278,7 @@ static BOOL content_layout_location( xmlNodePtr node, const char *attribute, cha
     char value[MAX_PATH];
     const char *p;
     SIZE_T used = 0;
-    if ( !out || !size || !content_text( node, attribute, value, sizeof( value ) ) ) return FALSE;
+    if ( !out || !size || !content_text( node, attribute, value, sizeof( value ), TRUE ) ) return FALSE;
     if ( !content_package_relative( value, value, sizeof( value ) ) ) return FALSE;
     for ( p = value; ; )
     {
@@ -309,17 +326,21 @@ static BOOL content_host_source( const char *text )
  * to absolute host paths, producers can use leading parent components to refer
  * to files outside their build root. Validate the suffix, but only allow steps
  * upwards here, never in the package path parser used for actual file access. */
-static BOOL content_layout_source( xmlNodePtr node, BOOL destination )
+static BOOL content_layout_source( xmlNodePtr node )
 {
     char value[MAX_PATH], normalized[MAX_PATH];
     if ( !content_text( node, "SourcePath", value, sizeof( value ) ) ) return FALSE;
-    if ( content_host_source( value ) ) return destination;
+    const BOOL host = content_host_source( value );
     const char *suffix = value;
     while ( suffix[0] == '.' && suffix[1] == '.' && ( suffix[2] == '/' || suffix[2] == '\\' ) )
         suffix += 3;
-    if ( suffix != value )
-        return destination && *suffix != '/' && *suffix != '\\' &&
-               content_package_relative( suffix, normalized, sizeof( normalized ) ) && *normalized;
+    if ( host || suffix != value )
+    {
+        char destination[MAX_PATH];
+        return content_text( node, "DestinationPath", destination, sizeof( destination ) ) &&
+               ( host || ( *suffix != '/' && *suffix != '\\' &&
+                           content_package_relative( suffix, normalized, sizeof( normalized ) ) && *normalized ) );
+    }
     return content_package_relative( value, normalized, sizeof( normalized ) );
 }
 
@@ -383,6 +404,100 @@ enum content_layout_coordinate
     CONTENT_LAYOUT_EXTRACTED = 2
 };
 
+/* The launcher revalidates the installed files and records absent groups.
+ * The hint is bound to the exact layout bytes and cannot grant a license. */
+struct content_layout_hint
+{
+    enum content_layout_coordinate coordinate = CONTENT_LAYOUT_DESTINATION;
+    BYTE omitted[CONTENT_LAYOUT_MAX_GROUPS / 8] = {};
+    BYTE digest[CONTENT_LAYOUT_DIGEST_BYTES] = {};
+    bool recorded = false;
+
+    bool skips( UINT index ) const
+    {
+        return index < CONTENT_LAYOUT_MAX_GROUPS &&
+               ( omitted[index / 8] & ( 1u << ( index % 8 ) ) );
+    }
+};
+
+static bool content_layout_hex( const WCHAR *text, BYTE *bytes, SIZE_T size )
+{
+    for ( SIZE_T i = 0; i < size * 2; ++i )
+    {
+        WCHAR digit = text[i];
+        if ( digit >= L'0' && digit <= L'9' ) digit -= L'0';
+        else if ( digit >= L'a' && digit <= L'f' ) digit = digit - L'a' + 10;
+        else return false;
+        bytes[i / 2] |= digit << ( i % 2 ? 0 : 4 );
+    }
+    return true;
+}
+
+static content_layout_hint content_layout_evidence( const WCHAR *root )
+{
+    const WCHAR *key = L"XODUS_CONTENT_LAYOUTS";
+    DWORD size = GetEnvironmentVariableW( key, nullptr, 0 );
+    // Each root is at most MAX_PATH - 1 characters followed by |coordinate|mask|digest.
+    constexpr SIZE_T mask_hex = CONTENT_LAYOUT_MAX_GROUPS / 8 * 2;
+    constexpr SIZE_T suffix_length = 4 + mask_hex + CONTENT_LAYOUT_DIGEST_BYTES * 2;
+    constexpr SIZE_T max_environment = CONTENT_MAX_ROOTS * ( MAX_PATH + suffix_length );
+    if ( !size || size > max_environment ) return {};
+    std::unique_ptr<WCHAR[]> value( new ( std::nothrow ) WCHAR[size]{} );
+    if ( !value || GetEnvironmentVariableW( key, value.get(), size ) >= size ) return {};
+    for ( WCHAR *entry = value.get(), *next; entry; entry = next )
+    {
+        next = wcschr( entry, L';' );
+        if ( next ) *next++ = 0;
+        const SIZE_T length = wcslen( entry );
+        if ( length <= suffix_length ) continue;
+        WCHAR *record = entry + length - suffix_length;
+        if ( record[0] != L'|' || record[2] != L'|' || record[3 + mask_hex] != L'|' ) continue;
+        *record = 0;
+        if ( wcscmp( entry, root ) ) continue;
+        if ( record[1] != L's' && record[1] != L'd' ) return {};
+        content_layout_hint hint;
+        hint.coordinate = record[1] == L's' ? CONTENT_LAYOUT_SOURCE : CONTENT_LAYOUT_DESTINATION;
+        if ( !content_layout_hex( record + 3, hint.omitted, sizeof( hint.omitted ) ) ||
+             !content_layout_hex( record + 4 + mask_hex, hint.digest, sizeof( hint.digest ) ) )
+            return {};
+        hint.recorded = true;
+        return hint;
+    }
+    return {};
+}
+
+static xmlDocPtr content_read_layout( const WCHAR *root, const WCHAR *file, content_layout_hint *hint )
+{
+    *hint = content_layout_evidence( root );
+    bool digest_matches = false;
+    xmlDocPtr doc = content_read_xml( file, CONTENT_LAYOUT_XML_LIMIT, hint->recorded ? hint->digest : nullptr,
+                                     &digest_matches );
+    if ( !digest_matches ) *hint = {};
+    return doc;
+}
+
+static bool content_skip_layout_group( const content_layout_hint &hint, UINT index, xmlNodePtr node,
+                                       const char *leaf, bool has_prefix )
+{
+    if ( !hint.recorded || !hint.skips( index ) ) return false;
+    if ( strpbrk( leaf, "*?" ) ) return true;
+    if ( has_prefix || stricmp( leaf, "resources.pri" ) ) return false;
+
+    char location[MAX_PATH];
+    if ( !xmlHasProp( node, BAD_CAST "SourcePath" ) ||
+         !content_layout_location( node, "SourcePath", location, sizeof( location ) ) || *location ||
+         ( xmlHasProp( node, BAD_CAST "DestinationPath" ) &&
+           ( !content_layout_location( node, "DestinationPath", location, sizeof( location ) ) || *location ) ) )
+        return false;
+    for ( node = node->parent; node; node = node->parent )
+    {
+        if ( node->type != XML_ELEMENT_NODE || strcmp( ( const char * )node->name, "Chunk" ) ) continue;
+        char id[32];
+        if ( content_text( node, "Id", id, sizeof( id ) ) && !strcmp( id, "Registration" ) ) return true;
+    }
+    return false;
+}
+
 /* A deployed desktop DLC can omit the packaging-only Launch XVD and flatten
  * the DelocalizedESM directory. Keep both rules narrow and shared with the
  * mount planner and chunk monitors; neither changes package licensing. */
@@ -443,12 +558,12 @@ static BOOL content_layout_declarations( xmlNodePtr node, UINT depth, UINT *grou
         {
             source = xmlHasProp( node, ( xmlChar * )"SourcePath" ) != NULL;
             destination = xmlHasProp( node, ( xmlChar * )"DestinationPath" ) != NULL;
-            if ( ++*groups > 256 || ( !source && !destination ) ||
+            if ( ++*groups > CONTENT_LAYOUT_MAX_GROUPS || ( !source && !destination ) ||
                  !content_text( node, "Include", include, sizeof( include ) ) ||
                  !content_relative( include, TRUE ) ||
                  !content_include_parts( include, prefix, sizeof( prefix ), &leaf ) || !*leaf ||
                  ( destination && !content_layout_location( node, "DestinationPath", prefix, sizeof( prefix ) ) ) ||
-                 ( source && !content_layout_source( node, destination ) ) )
+                 ( source && !content_layout_source( node ) ) )
                 return FALSE;
         }
         if ( !content_layout_declarations( node->children, depth + 1, groups ) ) return FALSE;
@@ -457,7 +572,8 @@ static BOOL content_layout_declarations( xmlNodePtr node, UINT depth, UINT *grou
 }
 
 static BOOL content_layout_files( const WCHAR *root, xmlNodePtr node, UINT depth, UINT *groups,
-                                  enum content_layout_coordinate coordinate )
+                                  enum content_layout_coordinate coordinate, const content_layout_hint &hint,
+                                  bool &has_payload )
 {
     char include[MAX_PATH], prefix[MAX_PATH], location[MAX_PATH];
     WCHAR relative[MAX_PATH], leaf[MAX_PATH], directory[MAX_PATH], pattern[MAX_PATH], *part;
@@ -471,7 +587,7 @@ static BOOL content_layout_files( const WCHAR *root, xmlNodePtr node, UINT depth
         if ( node->type != XML_ELEMENT_NODE ) continue;
         if ( !strcmp( ( char * )node->name, "FileGroup" ) )
         {
-            if ( ++*groups > 256 || !content_text( node, "Include", include, sizeof( include ) ) ||
+            if ( ++*groups > CONTENT_LAYOUT_MAX_GROUPS || !content_text( node, "Include", include, sizeof( include ) ) ||
                  !content_relative( include, TRUE ) ||
                  !content_include_parts( include, prefix, sizeof( prefix ), &suffix ) || !*suffix )
                 return FALSE;
@@ -494,6 +610,12 @@ static BOOL content_layout_files( const WCHAR *root, xmlNodePtr node, UINT depth
             }
             else
                 return FALSE;
+            if ( content_skip_layout_group( hint, *groups - 1, node, suffix, !!*prefix ) )
+            {
+                if ( !content_layout_files( root, node->children, depth + 1, groups, coordinate, hint, has_payload ) )
+                    return FALSE;
+                continue;
+            }
             if ( !MultiByteToWideChar( CP_UTF8, MB_ERR_INVALID_CHARS, location, -1, relative, MAX_PATH ) ) return FALSE;
             for ( part = relative; *part; ++part )
                 if ( *part == '/' ) *part = '\\';
@@ -542,83 +664,78 @@ static BOOL content_layout_files( const WCHAR *root, xmlNodePtr node, UINT depth
             if ( optional && GetLastError() != ERROR_NO_MORE_FILES ) found = FALSE;
             FindClose( find );
             if ( !found ) return FALSE;
+            has_payload = true;
         }
-        if ( !content_layout_files( root, node->children, depth + 1, groups, coordinate ) ) return FALSE;
+        if ( !content_layout_files( root, node->children, depth + 1, groups, coordinate, hint, has_payload ) ) return FALSE;
     }
     return TRUE;
 }
 
-/* The deployed destination coordinate is authoritative because the installer
- * materializes exactly those paths and package chunk readiness reads them.
- * The declared source coordinate is only a fallback for a tree that was not
- * remapped. */
+/* A verified record fixes the coordinate for the whole layout. Otherwise
+ * prefer the deployed tree, then the source and compatible extracted trees. */
 static BOOL content_layout_coordinate( const WCHAR *root, xmlNodePtr node,
-                                       enum content_layout_coordinate *coordinate, UINT *groups )
+                                       enum content_layout_coordinate *coordinate,
+                                       const content_layout_hint &hint )
 {
-    UINT declared = 0, visited = 0;
+    UINT declared = 0;
     if ( !content_layout_declarations( node, 0, &declared ) || !declared )
     {
         nexus_dlc_diagnostic( NEXUS_DLC_STAGE_LAYOUT_INVALID, E_INVALIDARG, declared );
         return FALSE;
     }
-    if ( content_layout_files( root, node, 0, &visited, CONTENT_LAYOUT_DESTINATION ) && visited )
+    const enum content_layout_coordinate candidates[] =
+        { CONTENT_LAYOUT_DESTINATION, CONTENT_LAYOUT_SOURCE, CONTENT_LAYOUT_EXTRACTED };
+    for ( auto candidate : candidates )
     {
-        *coordinate = CONTENT_LAYOUT_DESTINATION;
-        if ( groups ) *groups = visited;
-        nexus_dlc_diagnostic( NEXUS_DLC_STAGE_LAYOUT_DESTINATION, S_OK, visited );
-        return TRUE;
-    }
-    visited = 0;
-    if ( content_layout_files( root, node, 0, &visited, CONTENT_LAYOUT_SOURCE ) && visited )
-    {
-        *coordinate = CONTENT_LAYOUT_SOURCE;
-        if ( groups ) *groups = visited;
-        nexus_dlc_diagnostic( NEXUS_DLC_STAGE_LAYOUT_SOURCE, S_OK, visited );
-        return TRUE;
-    }
-    visited = 0;
-    if ( content_layout_files( root, node, 0, &visited, CONTENT_LAYOUT_EXTRACTED ) && visited )
-    {
-        *coordinate = CONTENT_LAYOUT_EXTRACTED;
-        if ( groups ) *groups = visited;
-        nexus_dlc_diagnostic( NEXUS_DLC_STAGE_LAYOUT_DESTINATION, S_OK, visited );
+        if ( hint.recorded && candidate != hint.coordinate ) continue;
+        UINT visited = 0;
+        bool has_payload = false;
+        if ( !content_layout_files( root, node, 0, &visited, candidate, hint, has_payload ) ||
+             ( hint.recorded && !has_payload ) )
+            continue;
+        *coordinate = candidate;
+        nexus_dlc_diagnostic( candidate == CONTENT_LAYOUT_SOURCE ? NEXUS_DLC_STAGE_LAYOUT_SOURCE
+                                                                : NEXUS_DLC_STAGE_LAYOUT_DESTINATION, S_OK, visited );
         return TRUE;
     }
     nexus_dlc_diagnostic( NEXUS_DLC_STAGE_LAYOUT_NONE, HRESULT_FROM_WIN32( ERROR_FILE_NOT_FOUND ), declared );
     return FALSE;
 }
 
+static HRESULT content_find_layout( const WCHAR *root, WCHAR *file, char *identifier )
+{
+    WCHAR pattern[MAX_PATH];
+    WIN32_FIND_DATAW data;
+    if ( !content_join( root, L"layout_*.xml", pattern ) ) return E_INVALIDARG;
+    HANDLE find = FindFirstFileW( pattern, &data );
+    if ( find == INVALID_HANDLE_VALUE ) return HRESULT_FROM_WIN32( GetLastError() );
+    HRESULT hr = E_INVALIDARG;
+    if ( !( data.dwFileAttributes & ( FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT ) ) &&
+         content_layout_id( data.cFileName, identifier ) && content_join( root, data.cFileName, file ) )
+    {
+        if ( FindNextFileW( find, &data ) ) hr = HRESULT_FROM_WIN32( ERROR_INVALID_DATA );
+        else
+        {
+            DWORD error = GetLastError();
+            hr = error == ERROR_NO_MORE_FILES ? S_OK : HRESULT_FROM_WIN32( error );
+        }
+    }
+    FindClose( find );
+    return hr;
+}
+
 static BOOL content_load_layout( struct content_package *package )
 {
-    WCHAR pattern[MAX_PATH], path[MAX_PATH];
-    WIN32_FIND_DATAW data;
-    HANDLE find;
-    xmlDocPtr doc;
-    xmlNodePtr root;
+    WCHAR file[MAX_PATH];
+    if ( FAILED( content_find_layout( package->path, file, package->identifier ) ) ) return FALSE;
+    content_layout_hint hint;
+    xmlDocPtr doc = content_read_layout( package->path, file, &hint );
+    xmlNodePtr root = doc ? xmlDocGetRootElement( doc ) : NULL;
     enum content_layout_coordinate coordinate;
-    UINT groups = 0, layouts = 0;
-    BOOL valid = FALSE;
-    if ( !content_join( package->path, L"layout_*.xml", pattern ) ||
-         ( find = FindFirstFileW( pattern, &data ) ) == INVALID_HANDLE_VALUE )
-        return FALSE;
-    do
-    {
-        if ( data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY ) continue;
-        if ( ++layouts != 1 || !content_layout_id( data.cFileName, package->identifier ) ||
-             !content_join( package->path, data.cFileName, path ) )
-        {
-            valid = FALSE;
-            break;
-        }
-        doc = content_read_xml( path, CONTENT_LAYOUT_XML_LIMIT );
-        root = doc ? xmlDocGetRootElement( doc ) : NULL;
-        valid = root && !strcmp( ( char * )root->name, "Package" ) &&
-                content_layout_coordinate( package->path, root->children, &coordinate, &groups ) && groups;
-        if ( doc ) xmlFreeDoc( doc );
-        if ( !valid ) break;
-        package->extracted_layout = coordinate == CONTENT_LAYOUT_EXTRACTED;
-    } while ( FindNextFileW( find, &data ) );
-    FindClose( find );
+    BOOL valid = root && !strcmp( ( char * )root->name, "Package" ) &&
+                 content_layout_coordinate( package->path, root->children, &coordinate, hint );
+    if ( valid ) package->extracted_layout = coordinate == CONTENT_LAYOUT_EXTRACTED;
+    if ( doc ) xmlFreeDoc( doc );
     return valid;
 }
 
@@ -807,7 +924,7 @@ static HRESULT content_discover( struct content_snapshot *snapshot )
     {
         next = wcschr( sep, ';' );
         if ( next ) *next++ = 0;
-        if ( ++i > 64 || !content_absolute( sep ) )
+        if ( ++i > CONTENT_MAX_ROOTS || !content_absolute( sep ) )
         {
             hr = E_INVALIDARG;
             break;

@@ -1062,7 +1062,20 @@
       "deployed-dlc-source-directory",
       "deployed-dlc-complete-declared-source-wins-over-flat",
       "deployed-dlc-hide-destination",
-      "deployed-dlc-source-only-detects-and-keeps-legacy-chunk-status"
+      "deployed-dlc-source-only-detects-and-keeps-legacy-chunk-status",
+      "launcher-layout-source-directory",
+      "launcher-layout-data-directory",
+      "launcher-layout-unrecorded-omissions-rejected",
+      "launcher-layout-record-set",
+      "launcher-layout-discovered",
+      "launcher-layout-source-record-controls-mount",
+      "launcher-layout-changed-bytes-rejected",
+      "launcher-layout-required-source-removed",
+      "launcher-layout-extra-omission-set",
+      "launcher-layout-required-file-cannot-be-omitted",
+      "launcher-layout-record-cleared",
+      "launcher-layout-block-directory",
+      "launcher-layout-complete-tree-without-record"
     ]
   }
 }
