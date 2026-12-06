@@ -3,8 +3,7 @@
 // Only use a sibling declaration for the same title, never infer an identity.
 #pragma once
 #include "Configuration.h"
-#include <charconv>
-#include <cmath>
+#include "LegacyServiceConfig.h"
 #include <cstring>
 #include <cwchar>
 #include <string>
@@ -20,19 +19,19 @@ inline HRESULT ParseLegacyServiceClient( const char *bytes, SIZE_T size, UINT32 
     IJsonValueStatics *factory = nullptr;
     IJsonValue *value = nullptr, *title = nullptr;
     IJsonObject *object = nullptr;
-    HSTRING name = nullptr, json = nullptr, key = nullptr, id = nullptr, titleText = nullptr;
+    HSTRING name = nullptr, json = nullptr, key = nullptr, id = nullptr;
     std::wstring wide;
     UINT32 length = 0, parsedTitle = 0;
     const WCHAR *text;
-    DOUBLE number;
     HRESULT hr, com;
     client.clear();
     client.reserve(16);
     if ( !bytes || !size || size > 65536 || !expectedTitle ) return E_INVALIDARG;
-    int count = MultiByteToWideChar( CP_UTF8, MB_ERR_INVALID_CHARS, bytes, size, nullptr, 0 );
+    const auto jsonBytes = LegacyServiceConfigJson( {bytes, size} );
+    int count = MultiByteToWideChar( CP_UTF8, MB_ERR_INVALID_CHARS, jsonBytes.data(), jsonBytes.size(), nullptr, 0 );
     if ( !count ) return E_INVALIDARG;
     wide.resize( count );
-    if ( MultiByteToWideChar( CP_UTF8, MB_ERR_INVALID_CHARS, bytes, size, wide.data(), count ) != count )
+    if ( MultiByteToWideChar( CP_UTF8, MB_ERR_INVALID_CHARS, jsonBytes.data(), jsonBytes.size(), wide.data(), count ) != count )
         return E_INVALIDARG;
     com = CoInitializeEx( nullptr, COINIT_MULTITHREADED );
     if ( FAILED( com ) && com != RPC_E_CHANGED_MODE ) return com;
@@ -60,34 +59,7 @@ inline HRESULT ParseLegacyServiceClient( const char *bytes, SIZE_T size, UINT32 
     WindowsDeleteString( key ); key = nullptr;
     if ( FAILED( hr = WindowsCreateString( L"TitleId", 7, &key ) ) ||
          FAILED( hr = object->GetNamedValue( key, &title ) ) ) goto done;
-    hr = title->GetNumber( &number );
-    if ( SUCCEEDED( hr ) )
-    {
-        if ( !std::isfinite( number ) || number <= 0 || number > MAXDWORD || std::floor( number ) != number )
-        { hr = E_INVALIDARG; goto done; }
-        parsedTitle = (UINT32)number;
-    }
-    else
-    {
-        if ( FAILED( hr = title->GetString( &titleText ) ) ) goto done;
-        UINT32 n;
-        const WCHAR *raw = WindowsGetStringRawBuffer( titleText, &n );
-        char ascii[11];
-        if ( !n || n >= sizeof(ascii) ) { hr = E_INVALIDARG; goto done; }
-        for ( UINT32 i = 0; i < n; ++i )
-        {
-            if ( raw[i] > 127 ) { hr = E_INVALIDARG; goto done; }
-            ascii[i] = (char)raw[i];
-        }
-        std::string_view input( ascii, n );
-        int base = 10;
-        if ( input.starts_with("0x") || input.starts_with("0X") ) { input.remove_prefix(2); base = 16; }
-        auto result = std::from_chars( input.data(), input.data()+input.size(), parsedTitle, base );
-        if ( base == 10 && (result.ec != std::errc{} || result.ptr != input.data()+input.size()) )
-            result = std::from_chars( input.data(), input.data()+input.size(), parsedTitle, 16 );
-        if ( result.ec != std::errc{} || result.ptr != input.data()+input.size() || !parsedTitle )
-        { hr = E_INVALIDARG; goto done; }
-    }
+    if ( FAILED( hr = ParseLegacyTitleId( title, parsedTitle ) ) ) goto done;
     if ( parsedTitle != expectedTitle ) { hr = E_INVALIDARG; goto done; }
     for ( UINT32 i = 0; i < length; ++i ) client.push_back( (char)text[i] );
     hr = S_OK;
@@ -97,7 +69,7 @@ done:
     if ( value ) value->Release();
     if ( factory ) factory->Release();
     WindowsDeleteString(name); WindowsDeleteString(json); WindowsDeleteString(key);
-    WindowsDeleteString(id); WindowsDeleteString(titleText);
+    WindowsDeleteString(id);
     if ( SUCCEEDED(com) ) CoUninitialize();
     return hr;
 }

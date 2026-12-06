@@ -163,8 +163,12 @@ static HRESULT get_rps_tickets( BOOL ui, char **user, char **device, char xbox[1
 {
     TicketTransport transport;
     XUser owner( transport );
+    nexus::GameConfiguration config;
+    config.msaAppId = msaAppId ? msaAppId : "";
+    config.fullTrust = fullTrust;
+    if ( legacyFullTrust ) config.game.attributes.emplace_back( "configVersion", "0" );
+    owner.SetConfiguration( config );
     auto result = get_rps_tickets( &owner, ui, user, device, xbox, store );
-    DeleteCriticalSection( &owner.deviceAuthSection );
     return result;
 }
 static void ticket_cases( void )

@@ -16,6 +16,7 @@ static BOOL fail_promote;
 static unsigned metadata_case;
 static unsigned listing_case;
 static const char *listing_override;
+static const char *expected_package_header;
 static bool resolve_enabled, reject_lock, fail_backup_copy, fail_conflict_promote, fail_upload_atom, fail_release;
 static unsigned dialog_calls, save_puts, atom_puts, mutation;
 static SaveConflictChoice selected_choice = SaveConflictChoice::Cancel;
@@ -70,6 +71,8 @@ HRESULT ClosedSaveTransport::SignedRequest( XUserHandle user, const char *method
     const char *response = NULL;
     char listing[512];
     ++requests;
+    if ( expected_package_header )
+        CHECK( "request-preserves-provider-package-family", headers && strstr( headers, expected_package_header ) );
     *out = NULL;
     *size = 0;
     *status = 500;
@@ -244,6 +247,7 @@ static void run_provider( BOOL files )
     snprintf( provider.root, sizeof( provider.root ), "%snexus-sync-%lu-%I64u-%u", path, GetCurrentProcessId(),
               GetTickCount64(), files );
     strcpy( provider.base, "https://fixture.invalid" );
+    strcpy( provider.package_family, "Nexus.LegacySaveFixture_testpublisher" );
     provider.quota = SAVE_QUOTA;
     provider.user = reinterpret_cast<XUserHandle>( 1 );
     create_directories( provider.root );
@@ -252,6 +256,12 @@ static void run_provider( BOOL files )
     hr = cloud_download( &provider, "Save", "Save", remote_time );
     CHECK( "failed-download-reported", FAILED( hr ) );
     preserved( &provider, FALSE );
+    if ( files )
+    {
+        hr = files_cloud_download( &provider, "Save", "Save", remote_time, NULL, FALSE );
+        CHECK( "files-staged-download-failure-reported", FAILED( hr ) );
+        preserved( &provider, FALSE );
+    }
     fail_second = FALSE;
     for ( metadata_case = 1; metadata_case <= 5; metadata_case++ )
     {
@@ -486,6 +496,7 @@ static void run_conflicts( BOOL files )
         provider.files = files; provider.cloud = TRUE; provider.user = reinterpret_cast<XUserHandle>( 1 );
         provider.transport = &closedTransport; provider.quota = SAVE_QUOTA;
         strcpy( provider.base, "https://fixture.invalid" );
+        strcpy( provider.package_family, "Nexus.LegacySaveFixture_testpublisher" );
         InitializeCriticalSection( &provider.cs ); create_directories( provider.root ); seed( &provider, TRUE );
         if ( scenario == 19 )
         {
@@ -579,6 +590,7 @@ static void run_conflicts( BOOL files )
 
 int main( void )
 {
+    expected_package_header = "x-xbl-pfn: Nexus.LegacySaveFixture_testpublisher\r\n";
     InitializeLogging();
     INITIALIZE_OPTIONS options{};
     options.isInlineConfig = TRUE;

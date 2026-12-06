@@ -10,6 +10,12 @@
 // clang-format on
 namespace nexus_store_context
 {
+// This durable-license ABI fixture has no product/update network transport.
+static HRESULT query_collection_products(const ProductQuery &, const std::atomic<bool> &, HANDLE,
+                                         CollectionProductSnapshot *out)
+{ *out = {}; return E_ACCESSDENIED; }
+static HRESULT query_package_updates(const std::atomic<bool> &) { return E_NOTIMPL; }
+
 static HRESULT query_game_license(XStoreGameLicense *out, const std::atomic<bool> &, HANDLE)
 {
     *out = {};

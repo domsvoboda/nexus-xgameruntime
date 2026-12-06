@@ -37,8 +37,9 @@ test('title presence is optional, genuine-claim-bound and supported by its launc
     assert.match(source,/generation == worker->generation && xuser_is_current_user\( worker->user \)/);
     assert.match(source,/SecureZeroMemory/);assert.match(source,/FreeLibraryAndExitThread/);
     assert.match(user,/SUCCEEDED\( hr \) && \*newUser \) nexus::presence::Start/);
-    assert.match(user,/presence && \( !title \|\| !user->titleToken/);
-    assert.match(user,/actual != user->xuid/);
+    const session=read('src/System/User/AuthSession.cpp');
+    assert.match(session,/presence && \( !title \|\| !user->titleToken/);
+    assert.match(session,/actual != user->xuid/);
     assert.ok(source.includes('\\"state\\":\\"active\\"'));
     for(const value of ['UsesGenuineTitleDeviceAndMatchingUserAndSignsOnlyCurrentTitle','MissingTitleTokenNeverFallsBackToOrdinaryUserAuthorization','WrongMalformedOrMissingAuthenticatedIdentityNeverPublishes','MissingEndpointOrUnsupportedPolicyFailsClosedWithoutBreakingLogin','DenialCancelledAndInvalidInputsHaveNoPresenceSideEffects'])assert.ok(read('scripts/test-authentication.mjs').includes(value));
 });
@@ -254,7 +255,7 @@ test('save commit recovery retains dirty revisions and tests cold relaunch confl
     assert.match(fixture,/#include "gamesave-transfer.cpp"/);
     for(const label of ['commit-release-error-visible','commit-relaunch-can-sync','commit-real-conflict-preserved','commit-real-conflict-no-write','newer-local-not-acknowledged','acknowledged-remote-base-durable','newer-local-relaunch-upload'])
         assert.ok(fixture.includes('"'+label+'"'),label);
-    assert.match(read('tests/CMakeLists.txt'),/foreach\(probe sync transfer commit atomic index fencing lifecycle\)/);
+    assert.match(read('tests/CMakeLists.txt'),/foreach\(probe sync transfer commit atomic index fencing lifecycle deferred-delete legacy-changes\)/);
     assert.match(read('scripts/test-component.mjs'),/\['nexus_gamesave-commit', 183\]/);
     for(const label of ['read-error-sync-reported','read-error-update-reported','read-error-original-revision',
         'delete-failure-reported','delete-failure-index-unchanged','delete-retry-index'])
@@ -496,7 +497,7 @@ test('WinRT-dependent privilege validation has a separate matching-engine gate',
     assert.match(read('scripts/test-user-contracts.mjs'),/auth-metadata',200/);
     assert.doesNotMatch(read('scripts/test-component.mjs'),/\['nexus_user-privilege',/);
     // Windows.Data.Json is not registered in stock Wine, so these parse through it only on the matching engine.
-    for(const [name,minimum] of [['legacy-service-client',70],['auth-rejection-metadata',28],['store-license-map',90],['windows-title-auth',325]]){
+    for(const [name,minimum] of [['legacy-service-client',123],['auth-rejection-metadata',28],['store-license-map',90],['windows-title-auth',325]]){
         assert.ok(read('scripts/test-user-contracts.mjs').includes(`['${name}',${minimum}]`),name);
         assert.ok(!read('scripts/test-component.mjs').includes(`['nexus_${name}',`),name);
     }
@@ -566,7 +567,7 @@ test('remote save fencing requires synthetic ABA, crash and concurrent local-wri
 
 
 test('persistent save sessions keep one worker per key and verify warm baselines',()=>{
-    assert.match(read('tests/CMakeLists.txt'),/foreach\(probe sync transfer commit atomic index fencing lifecycle\)/);
+    assert.match(read('tests/CMakeLists.txt'),/foreach\(probe sync transfer commit atomic index fencing lifecycle deferred-delete legacy-changes\)/);
     assert.match(read('scripts/test-component.mjs'),/\['nexus_gamesave-lifecycle', 179\]/);
     assert.match(read('src/System/XGameSave.cpp'),/save_version_guard version\( provider, name, &expected, exists \)/);
     const fixture=read('tests/Nexus/gamesave-lifecycle.cpp');
@@ -615,7 +616,9 @@ test('sign-in HTTP cancellation retains synchronous ownership and stops later wo
     const name='SignInHttpCancellationRetainsHeldCallAndStopsEveryLaterPhase';
     assert.ok(read('tests/Nexus/test_user.cpp').includes('TEST( NexusAuthentication, '+name+' )'));
     assert.ok(read('scripts/test-authentication.mjs').includes("'"+name+"'"));
-    assert.equal([...read('src/System/XUser.cpp').matchAll(/user->transport\.HttpCancellable\(/g)].length,5);
+    const session=read('src/System/User/AuthSession.cpp');
+    assert.equal([...session.matchAll(/user->ProtocolRequest\(/g)].length,5);
+    assert.match(session,/!selectedAccount \) return transport\.HttpCancellable\(.*cancel \)/);
 });
 
 test('native authentication gate requires production cold-path and terminal-retry regressions',()=>{

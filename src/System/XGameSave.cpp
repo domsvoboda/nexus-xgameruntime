@@ -102,11 +102,16 @@ struct save_upload
     struct container_state state;
     BYTE **data;
     SIZE_T *sizes;
+    BOOL deleting;
 };
 
 struct XGameSaveProvider
 {
     SaveTransport *transport;
+    BOOL owns_transport;
+    char package_family[257];
+    char **legacy_changed;
+    UINT32 legacy_changed_count;
     XUserHandle user;
     char *scid;
     char root[2048];
@@ -142,6 +147,8 @@ struct XGameSaveProvider
     DWORD init_thread;
     WCHAR canonical_root[4096];
 };
+
+HRESULT SaveTransport::ValidateAccount( XUserHandle user ) { return user->ValidateBinding(); }
 
 static SaveConflictChoice show_save_conflict( const WCHAR *details );
 
@@ -768,6 +775,8 @@ static HRESULT ensure_incarnation( container_state *state )
         return E_FAIL;
     return S_OK;
 }
+#include "GameSave/DeferredDeletes.h"
+
 static BOOL same_save_version( const container_state *a, const container_state *b )
 {
     return a->revision == b->revision && !strcmp( a->incarnation, b->incarnation ) && a->dirty == b->dirty &&
@@ -775,6 +784,8 @@ static BOOL same_save_version( const container_state *a, const container_state *
 }
 static HRESULT current_save_version( XGameSaveProvider *provider, const container_state *expected )
 {
+    HRESULT allowed = check_no_pending_delete( provider, expected->name );
+    if ( FAILED( allowed ) ) return allowed;
     container_state current{};
     HRESULT hr = load_state( provider, expected->name, &current );
     if ( SUCCEEDED( hr ) && !same_save_version( expected, &current ) ) hr = E_GS_CONTAINER_NOT_IN_SYNC;
@@ -795,7 +806,7 @@ public:
                         BOOL expected_exists = FALSE ) : provider( p )
     {
         save_cs_lock local( &p->cs ); save_root_lock root( p );
-        initial = root.status;
+        initial = FAILED( root.status ) ? root.status : check_no_pending_delete( p, name );
         if ( SUCCEEDED( initial ) ) { observed = TRUE; initial = load_state( p, name, &captured ); }
         if ( expected && ( expected_exists != SUCCEEDED( initial ) ||
              ( expected_exists && !same_save_version( expected, &captured ) ) ) ) initial = E_GS_CONTAINER_NOT_IN_SYNC;
@@ -809,6 +820,8 @@ public:
     HRESULT check() const
     {
         if ( FAILED( status() ) ) return status();
+        HRESULT allowed = check_no_pending_delete( provider, captured.name );
+        if ( FAILED( allowed ) ) return allowed;
         container_state current{};
         HRESULT now = load_state( provider, captured.name, &current );
         BOOL absent = now == HRESULT_FROM_WIN32( ERROR_FILE_NOT_FOUND ) || now == HRESULT_FROM_WIN32( ERROR_PATH_NOT_FOUND );
@@ -947,7 +960,7 @@ static HRESULT cloud_request( struct XGameSaveProvider *provider, const char *me
 
     snprintf( url, sizeof( url ), "%s%s", provider->base, path );
     snprintf( headers, sizeof( headers ), "x-xbl-contract-version: 107\r\nx-xbl-pfn: %s\r\n%s",
-              GetSavePackageFamilyName(), extraHeaders ? extraHeaders : "" );
+              *provider->package_family ? provider->package_family : GetSavePackageFamilyName(), extraHeaders ? extraHeaders : "" );
     auto &transport = GetSaveTransport( provider );
     hr = limit ? transport.ReadAtomBounded( provider->user, url, provider->auth, headers, limit, signatureLock,
                                             status, buffer, bufferSize )
@@ -1378,6 +1391,12 @@ static HRESULT record_cloud_commit( struct XGameSaveProvider *provider, const st
 {
     save_cs_lock local( &provider->cs ); save_root_lock lock( provider );
     if ( FAILED( lock.status ) ) return lock.status;
+    /* A durable local deletion may complete while this upload is in flight.
+     * Its cloud deletion owns the retired container after this upload releases the gate. */
+    const HRESULT deletion_status = pending_delete( provider, uploaded->name );
+    if ( deletion_status == S_OK ) return S_OK;
+    if ( FAILED( deletion_status ) ) return deletion_status;
+
     container_state current{};
     HRESULT hr = load_state( provider, uploaded->name, &current );
     if ( SUCCEEDED( hr ) && strcmp( current.incarnation, uploaded->incarnation ) ) hr = E_GS_CONTAINER_NOT_IN_SYNC;
@@ -1402,7 +1421,7 @@ static HRESULT record_cloud_commit( struct XGameSaveProvider *provider, const st
 }
 
 static HRESULT cloud_upload_data( struct XGameSaveProvider *provider, struct container_state *state, BYTE **snapshot,
-                                  SIZE_T *snapshot_sizes, BOOL verify_baseline = TRUE )
+                                  SIZE_T *snapshot_sizes, BOOL verify_baseline = TRUE, BOOL *superseded = nullptr )
 {
     char path[2048], blob[2048], timestamp[48], *enc, *encDisplay, *json, *p;
     SIZE_T size, jsonSize = 32;
@@ -1410,6 +1429,7 @@ static HRESULT cloud_upload_data( struct XGameSaveProvider *provider, struct con
     DWORD status;
     HRESULT hr = S_OK;
 
+    if ( superseded ) *superseded = FALSE;
     if ( !provider->cloud ) return S_FALSE;
     save_remote_lock remote( provider );
     if ( FAILED( remote.status ) ) return remote.status;
@@ -1418,9 +1438,15 @@ static HRESULT cloud_upload_data( struct XGameSaveProvider *provider, struct con
         save_cs_lock local( &provider->cs ); save_root_lock lock( provider );
         if ( FAILED( lock.status ) ) return lock.status;
         container_state current{};
-        hr = load_state( provider, state->name, &current );
+        hr = check_no_pending_delete( provider, state->name );
+        if ( hr == E_GS_CONTAINER_NOT_IN_SYNC && superseded ) *superseded = TRUE;
+        if ( SUCCEEDED( hr ) ) hr = load_state( provider, state->name, &current );
         if ( SUCCEEDED( hr ) && ( !current.dirty || !state->dirty || current.revision != state->revision ||
-             strcmp( current.incarnation, state->incarnation ) ) ) hr = E_GS_CONTAINER_NOT_IN_SYNC;
+             strcmp( current.incarnation, state->incarnation ) ) )
+        {
+            if ( superseded ) *superseded = TRUE;
+            hr = E_GS_CONTAINER_NOT_IN_SYNC;
+        }
         /* A completed older upload may only advance this queued write's
          * remote baseline; that does not invalidate its immutable payload. */
         if ( SUCCEEDED( hr ) ) lstrcpynA( state->remote, current.remote, sizeof( state->remote ) );
@@ -1625,7 +1651,7 @@ static void cancel_pending_upload( struct XGameSaveProvider *provider, const cha
     struct save_upload **entry = &provider->uploads, *old;
     while ( *entry )
     {
-        if ( strcmp( ( *entry )->state.name, name ) )
+        if ( ( *entry )->deleting || strcmp( ( *entry )->state.name, name ) )
         {
             entry = &( *entry )->next;
             continue;
@@ -1651,6 +1677,7 @@ static void queue_upload( struct XGameSaveProvider *provider, const char *name )
     if ( !( upload = snapshot_upload( provider, name ) ) )
     {
         WARN( "cannot snapshot cloud upload; durable dirty index retained for retry.\n" );
+        if ( provider->owns_transport ) SaveStatus( "nexus-uwp-saves: upload pending retained=1\n" );
         return;
     }
     for ( tail = &provider->uploads; *tail; tail = &( *tail )->next )
@@ -1700,16 +1727,29 @@ static DWORD WINAPI upload_worker( void *context )
                 free_upload( upload );
                 continue;
             }
-            hr = FAILED( gate.status ) ? gate.status :
-                 cloud_upload_data( provider, &upload->state, upload->data, upload->sizes );
-            if ( FAILED( hr ) )
+            BOOL superseded = FALSE;
+            hr = gate.status;
+            if ( upload->deleting )
+            {
+                if ( SUCCEEDED( hr ) ) hr = flush_deferred_delete( provider, upload->state.name );
+                if ( FAILED( hr ) ) WARN( "cloud deletion failed, hr %#lx; deletion retained for retry.\n", hr );
+                if ( FAILED( hr ) && provider->owns_transport )
+                    SaveStatus( "nexus-uwp-saves: upload hr=%08lx retained=1\n", hr );
+                free_upload( upload );
+                continue;
+            }
+            if ( SUCCEEDED( hr ) )
+                hr = cloud_upload_data( provider, &upload->state, upload->data, upload->sizes, TRUE, &superseded );
+            if ( FAILED( hr ) && !superseded )
             {
                 if ( hr == E_GS_CONTAINER_NOT_IN_SYNC )
-                    SaveStatus( "background upload skipped: superseded snapshot or changed remote baseline; dirty save "
+                    SaveStatus( "background upload skipped: changed remote baseline; dirty save "
                                 "retained.\n" );
                 else
                     WARN( "background upload failed, hr %#lx; dirty save retained for retry at the next submit or "
                           "explicit shutdown.\n", hr );
+                if ( provider->owns_transport )
+                    SaveStatus( "nexus-uwp-saves: upload hr=%08lx retained=1\n", hr );
             }
             free_upload( upload );
         }
@@ -1747,7 +1787,7 @@ static HRESULT cloud_delete( struct XGameSaveProvider *provider, const char *nam
      * authoritative baseline under the lease before removing a container that
      * another device changed or created. Older force/files paths retain their
      * previous explicit-delete behavior. */
-    if ( provider->managed_auto )
+    if ( provider->managed_auto || *provider->package_family )
     {
         container_state absent{};
         const container_state *baseline = expected;
@@ -1756,7 +1796,12 @@ static HRESULT cloud_delete( struct XGameSaveProvider *provider, const char *nam
             absent.name = const_cast<char *>( name );
             baseline = &absent;
         }
-        hr = save_verify_remote_baseline( provider, baseline );
+        hr = save_verify_remote_baseline( provider, baseline, *provider->package_family != 0 );
+        if ( hr == S_FALSE )
+        {
+            free( enc );
+            return cloud_unlock( provider, FALSE );
+        }
         if ( FAILED( hr ) )
         {
             free( enc );
@@ -1891,6 +1936,8 @@ static HRESULT cloud_sync( struct XGameSaveProvider *provider )
     if ( FAILED( hr = GetSaveTransport( provider )
                           .Authorization( provider->user, "http://xboxlive.com", &provider->auth ) ) )
         return hr;
+
+    if ( FAILED( hr = flush_deferred_deletes( provider, true ) ) ) return hr;
 
 list_again:
     if ( FAILED( hr = cloud_request( provider, "GET", "", NULL, NULL, 0, &status, &buffer, &size ) ) ) return hr;
@@ -2118,6 +2165,7 @@ static void save_provider_discard( XGameSaveProvider *provider )
 {
     if ( !provider ) return;
     if ( provider->user ) GetSaveTransport( provider ).CloseUser( provider->user );
+    if ( provider->owns_transport ) delete provider->transport;
     DeleteCriticalSection( &provider->cs );
     free( provider->scid );
     free( provider );
@@ -2216,6 +2264,7 @@ static HRESULT start_cloud_provider( XGameSaveProvider *provider, BOOL fallback_
     {
         ERR( "cloud sync failed, hr %#lx; local saves only for this session.\n", hr );
         if ( provider->locked ) cloud_unlock( provider, FALSE );
+        if ( *provider->package_family ) return hr;
         cloud_disable( provider );
         return S_OK;
     }
@@ -2256,7 +2305,8 @@ static HRESULT start_cloud_provider( XGameSaveProvider *provider, BOOL fallback_
 }
 
 static HRESULT initialize_provider( XUserHandle user, const char *configurationId, XGameSaveProviderHandle *out,
-                                    SaveTransport *transport = NULL )
+                                    const char *package = nullptr, SaveTransport *transport = nullptr,
+                                    HRESULT (*before_sync)(XGameSaveProvider *,void *) = nullptr, void *sync_context = nullptr )
 {
     struct XGameSaveProvider *candidate, *provider;
     XUserHandle duplicated = NULL;
@@ -2264,8 +2314,8 @@ static HRESULT initialize_provider( XUserHandle user, const char *configurationI
     HRESULT hr;
     if ( !user || !configurationId || !out ) return E_INVALIDARG;
     const bool disabled = save_sync_disabled();
-    const BOOL cloud = !disabled && GetSavePackageFamilyName() != NULL;
-    const BOOL managed = cloud && sync_mode() == SYNC_AUTO;
+    const BOOL cloud = !disabled && ( package != NULL || GetSavePackageFamilyName() != NULL );
+    const BOOL managed = !package && cloud && sync_mode() == SYNC_AUTO;
     if ( FAILED( hr = ( x_user_impl )->XUserDuplicateHandle( user, &duplicated ) ) ) return hr;
     candidate = save_provider_alloc( duplicated, xuser_get_xuid( user ), configurationId, NULL, transport );
     if ( !candidate )
@@ -2274,6 +2324,9 @@ static HRESULT initialize_provider( XUserHandle user, const char *configurationI
         return E_OUTOFMEMORY;
     }
 
+    if ( package ) lstrcpynA( candidate->package_family, package, sizeof( candidate->package_family ) );
+    if ( before_sync && FAILED( hr = before_sync( candidate, sync_context ) ) )
+    { destroy_provider( candidate ); return hr; }
     candidate->cloud = cloud;
     if ( disabled )
     {
@@ -2343,6 +2396,8 @@ static BOOL flush_dirty_upload( struct XGameSaveProvider *provider, const char *
         hr = cloud_upload( provider, &state );
         if ( FAILED( hr ) ) WARN( "final cloud upload failed, hr %#lx; dirty save retained.\n", hr );
     }
+    if ( context && FAILED( hr ) && SUCCEEDED( *static_cast<HRESULT *>( context ) ) )
+        *static_cast<HRESULT *>( context ) = hr;
     free_state( &state );
     return TRUE;
 }
@@ -2352,6 +2407,7 @@ static BOOL flush_dirty_upload( struct XGameSaveProvider *provider, const char *
 static void destroy_provider( struct XGameSaveProvider *provider )
 {
     if ( !provider ) return;
+    HRESULT final_result = S_OK;
     if ( provider->upload_thread )
     {
         EnterCriticalSection( &provider->cs );
@@ -2359,7 +2415,13 @@ static void destroy_provider( struct XGameSaveProvider *provider )
         SetEvent( provider->upload_event );
         LeaveCriticalSection( &provider->cs );
         WaitForSingleObject( provider->upload_thread, INFINITE );
-        enumerate_local( provider, flush_dirty_upload, NULL );
+        /* Includes snapshots that could not be allocated and genuine upload
+         * failures. One final attempt, never a busy retry loop. */
+        HRESULT deleted = flush_deferred_deletes( provider );
+        if ( FAILED( deleted ) ) WARN( "pending cloud deletion retained, hr %#lx.\n", deleted );
+        final_result = deleted;
+        HRESULT enumerated = enumerate_local( provider, flush_dirty_upload, &final_result );
+        if ( SUCCEEDED( final_result ) && FAILED( enumerated ) ) final_result = enumerated;
         CloseHandle( provider->upload_thread );
         CloseHandle( provider->upload_event );
         /* No worker remains, so a later auth refresh must not touch cloud_cs. */
@@ -2367,11 +2429,17 @@ static void destroy_provider( struct XGameSaveProvider *provider )
         provider->upload_event = NULL;
         DeleteCriticalSection( &provider->cloud_cs );
     }
-    cloud_unlock( provider, FALSE );
+    HRESULT released = cloud_unlock( provider, FALSE );
+    if ( SUCCEEDED( final_result ) && FAILED( released ) ) final_result = released;
+    if ( provider->owns_transport )
+        SaveStatus( "nexus-uwp-saves: final-sync hr=%08lx\n", final_result );
     if ( provider->user ) GetSaveTransport( provider ).CloseUser( provider->user );
+    if ( provider->owns_transport ) delete provider->transport;
     DeleteCriticalSection( &provider->cs );
     free( provider->auth );
     free( provider->scid );
+    for (UINT32 i=0;i<provider->legacy_changed_count;++i) free(provider->legacy_changed[i]);
+    free(provider->legacy_changed);
     free( provider );
 }
 
@@ -2540,6 +2608,36 @@ static HRESULT delete_container( struct XGameSaveProvider *provider, const char 
     return hr;
 }
 
+HRESULT nexus::DeferGameSaveContainerDelete( XGameSaveProviderHandle provider, const char *name )
+{
+    if ( !provider || !name || !*name || !deferred_deletes_enabled( provider ) ) return E_INVALIDARG;
+    save_cs_lock local( &provider->cs ); save_root_lock root( provider );
+    if ( FAILED( root.status ) ) return root.status;
+    container_state state{};
+    HRESULT hr = load_state( provider, name, &state );
+    free_state( &state );
+    if ( FAILED( hr ) && hr != HRESULT_FROM_WIN32( ERROR_FILE_NOT_FOUND ) &&
+         hr != HRESULT_FROM_WIN32( ERROR_PATH_NOT_FOUND ) ) return hr;
+    if ( FAILED( hr = commit_deferred_delete( provider, name ) ) ) return hr;
+    cancel_pending_upload( provider, name );
+    if ( !provider->cloud || !provider->upload_event ) return S_OK;
+
+    save_upload **tail = &provider->uploads;
+    for ( ; *tail; tail = &( *tail )->next )
+        if ( ( *tail )->deleting && !strcmp( ( *tail )->state.name, name ) ) return S_OK;
+    auto item = static_cast<save_upload *>( calloc( 1, sizeof( save_upload ) ) );
+    if ( !item || !( item->state.name = strdup( name ) ) )
+    {
+        free( item );
+        WARN( "delete queue allocation failed; deletion retained for retry.\n" );
+        return S_OK;
+    }
+    item->deleting = TRUE;
+    *tail = item;
+    SetEvent( provider->upload_event );
+    return S_OK;
+}
+
 struct info_context
 {
     const char *prefix;
@@ -2629,34 +2727,30 @@ static HRESULT prepare_read( struct read_request *req )
     if ( FAILED( lock.status ) ) return lock.status;
     struct container_state state;
     char path[2048];
-    SIZE_T size = 0, offset;
+    SIZE_T size = 0, offset = 0;
     UINT32 count;
     HRESULT hr;
 
-    EnterCriticalSection( &req->container->provider->cs );
     if ( FAILED( hr = load_state( req->container->provider, req->container->name, &state ) ) )
     {
         free_state( &state );
-        LeaveCriticalSection( &req->container->provider->cs );
         if ( hr == HRESULT_FROM_WIN32( ERROR_FILE_NOT_FOUND ) || hr == HRESULT_FROM_WIN32( ERROR_PATH_NOT_FOUND ) )
             hr = req->names ? E_GS_BLOB_NOT_FOUND : ( req->preparedCount = 0, req->preparedSize = 0, S_OK );
         return hr;
     }
     count = req->names ? req->count : state.count;
-    for ( UINT32 i = 0; i < count; i++ )
+    if ( count > ( SIZE_MAX - 1 ) / sizeof( XGameSaveBlob ) ) hr = E_GS_UPDATE_TOO_BIG;
+    else size = offset = count * sizeof( XGameSaveBlob );
+    for ( UINT32 i = 0; SUCCEEDED( hr ) && i < count; ++i )
     {
-        struct blob_entry *entry = req->names ? find_blob( &state, req->names[i] ) : &state.blobs[i];
-        if ( !entry )
-        {
-            free_state( &state );
-            LeaveCriticalSection( &req->container->provider->cs );
-            return E_GS_BLOB_NOT_FOUND;
-        }
-        size += sizeof( XGameSaveBlob ) + strlen( entry->name ) + 1 + entry->size;
+        const auto *entry = req->names ? find_blob( &state, req->names[i] ) : &state.blobs[i];
+        if ( !entry ) { hr = E_GS_BLOB_NOT_FOUND; break; }
+        const SIZE_T nameSize = strlen( entry->name ) + 1;
+        if ( nameSize > SIZE_MAX - 1 - size || entry->size > SIZE_MAX - 1 - size - nameSize )
+        { hr = E_GS_UPDATE_TOO_BIG; break; }
+        size += nameSize + entry->size;
     }
-    if ( !( req->prepared = static_cast<std::remove_reference_t<decltype( req->prepared )>>( calloc( 1, size + 1 ) ) ) )
-        hr = E_OUTOFMEMORY;
-    offset = count * sizeof( XGameSaveBlob );
+    if ( SUCCEEDED( hr ) && !( req->prepared = static_cast<BYTE *>( calloc( 1, size + 1 ) ) ) ) hr = E_OUTOFMEMORY;
     for ( UINT32 i = 0; SUCCEEDED( hr ) && i < count; i++ )
     {
         struct blob_entry *entry = req->names ? find_blob( &state, req->names[i] ) : &state.blobs[i];
@@ -2666,7 +2760,8 @@ static HRESULT prepare_read( struct read_request *req )
         blob->info.name = ( const char * )( ULONG_PTR )offset;
         strcpy( ( char * )req->prepared + offset, entry->name );
         offset += strlen( entry->name ) + 1;
-        blob_path( req->container->provider, req->container->name, entry->name, path, sizeof( path ) );
+        if ( !blob_path( req->container->provider, req->container->name, entry->name, path, sizeof( path ) ) )
+        { hr = E_OUTOFMEMORY; break; }
         if ( FAILED( hr = read_file( path, &data, &dataSize ) ) ) break;
         blob->info.size = std::min<SIZE_T>( dataSize, entry->size );
         blob->data = ( UINT8 * )( ULONG_PTR )offset;
@@ -2675,7 +2770,6 @@ static HRESULT prepare_read( struct read_request *req )
         free( data );
     }
     free_state( &state );
-    LeaveCriticalSection( &req->container->provider->cs );
     req->preparedSize = size;
     req->preparedCount = count;
     return hr;
@@ -3579,3 +3673,5 @@ IXGameSaveImpl *GetGameSaveInterface() noexcept
     static XGameSaveImpl save;
     return &save;
 }
+
+#include "GameSave/Legacy.h"

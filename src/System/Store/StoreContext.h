@@ -18,6 +18,8 @@
 #include <algorithm>
 #include "StoreLicenseData.h"
 
+#include "StoreProductIds.h"
+
 namespace nexus_store_context
 {
 
@@ -31,6 +33,17 @@ static const GUID IID_IStoreAppLicense = { 0xf389f9de, 0x73c0, 0x45ce, { 0x9b, 0
 static const GUID IID_IAsyncOperation_StoreAppLicense = { 0x3866370b, 0xafc6, 0x5d01, { 0x84, 0xc2, 0x45, 0x74, 0x62, 0x8d, 0xe5, 0x39 } };
 
 enum : int { STATUS_STARTED = 0, STATUS_COMPLETED = 1, STATUS_CANCELED = 2, STATUS_ERROR = 3 };
+
+static UINT32 next_store_operation_id()
+{
+    static std::atomic<UINT32> next{ 0 };
+    UINT32 value;
+    do
+    {
+        value = next.fetch_add( 1, std::memory_order_relaxed ) + 1;
+    } while ( !value );
+    return value;
+}
 
 static const HRESULT E_ILLEGAL_METHOD_CALL_ = static_cast<HRESULT>( 0x8000000E );
 static const HRESULT E_ILLEGAL_DELEGATE_ASSIGNMENT_ = static_cast<HRESULT>( 0x80000018 );
@@ -112,6 +125,9 @@ struct IStoreContextStatics_ : IInspectable
     virtual HRESULT STDMETHODCALLTYPE GetDefault( IStoreContext_ **context ) = 0;
     virtual HRESULT STDMETHODCALLTYPE GetForUser( IInspectable *user, IStoreContext_ **context ) = 0;
 };
+
+#include "StoreContextEvents.h"
+static void notify_verified_game_license( const XStoreGameLicense &license );
 
 /* ---- the verified license ---- */
 
@@ -241,6 +257,7 @@ public:
 
 class AppLicenseOperation final : public IAsyncOperation_StoreAppLicense, public IAsyncInfo_
 {
+    const UINT32 operation_id = next_store_operation_id();
     std::atomic<ULONG> refs{ 1 };
     SRWLOCK lock = SRWLOCK_INIT;
     int status = STATUS_STARTED;
@@ -278,6 +295,7 @@ class AppLicenseOperation final : public IAsyncOperation_StoreAppLicense, public
         notify = operation->handler;
         if ( notify ) notify->AddRef();
         ReleaseSRWLockExclusive( &operation->lock );
+        if ( SUCCEEDED( hr ) ) notify_verified_game_license( license );
         if ( notify )
         {
             notify->Invoke( operation, terminal );
@@ -402,7 +420,7 @@ public:
     HRESULT STDMETHODCALLTYPE get_Id( UINT32 *id ) override
     {
         if ( !id ) return E_POINTER;
-        *id = 1;
+        *id = operation_id;
         return S_OK;
     }
     HRESULT STDMETHODCALLTYPE get_Status( int *value ) override
@@ -451,9 +469,16 @@ public:
     }
 };
 
+#include "StoreAsyncOperation.h"
+#include "StoreProductCollection.h"
+#include "StorePackageUpdates.h"
+
 class StoreContext final : public IStoreContext_
 {
+    LicenseEvents<OfflineLicenseHandler, offline_handler_iid> license_events;
+
 public:
+    void notify_license( const XStoreGameLicense &license ) { license_events.notify( license, this, nullptr ); }
     HRESULT STDMETHODCALLTYPE QueryInterface( REFIID iid, void **out ) override
     {
         if ( !out ) return E_POINTER;
@@ -480,14 +505,14 @@ public:
         *user = nullptr;
         return S_OK;
     }
-    /* No change-event source exists yet. Do not invent a successful subscription. */
-    HRESULT STDMETHODCALLTYPE add_OfflineLicensesChanged( IUnknown *, INT64 *token ) override
+    HRESULT STDMETHODCALLTYPE add_OfflineLicensesChanged( IUnknown *handler, INT64 *token ) override
     {
-        if ( !token ) return E_POINTER;
-        *token = 0;
-        return E_NOTIMPL;
+        return license_events.add( handler, token );
     }
-    HRESULT STDMETHODCALLTYPE remove_OfflineLicensesChanged( INT64 ) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE remove_OfflineLicensesChanged( INT64 token ) override
+    {
+        return license_events.remove( token );
+    }
     HRESULT STDMETHODCALLTYPE GetAppLicenseAsync( IAsyncOperation_StoreAppLicense **operation ) override
     {
         if ( !operation ) return E_POINTER;
@@ -507,23 +532,34 @@ public:
     HRESULT STDMETHODCALLTYPE GetCustomerPurchaseIdAsync( HSTRING, HSTRING, IInspectable ** ) override { return E_NOTIMPL; }
     HRESULT STDMETHODCALLTYPE GetCustomerCollectionsIdAsync( HSTRING, HSTRING, IInspectable ** ) override { return E_NOTIMPL; }
     HRESULT STDMETHODCALLTYPE GetStoreProductForCurrentAppAsync( IInspectable ** ) override { return E_NOTIMPL; }
-    HRESULT STDMETHODCALLTYPE GetStoreProductsAsync( IInspectable *, IInspectable *, IInspectable ** ) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE GetStoreProductsAsync( IInspectable *kinds, IInspectable *ids, IInspectable **out ) override
+    {
+        if (!out) return E_POINTER;
+        *out = nullptr;
+        if (!ids) return E_INVALIDARG;
+        return start_collection(kinds, out, ids);
+    }
     HRESULT STDMETHODCALLTYPE GetAssociatedStoreProductsAsync( IInspectable *, IInspectable ** ) override { return E_NOTIMPL; }
     HRESULT STDMETHODCALLTYPE GetAssociatedStoreProductsWithPagingAsync( IInspectable *, UINT32, IInspectable ** ) override { return E_NOTIMPL; }
-    HRESULT STDMETHODCALLTYPE GetUserCollectionAsync( IInspectable *, IInspectable ** ) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE GetUserCollectionAsync( IInspectable *kinds, IInspectable **out ) override { return start_collection(kinds,out); }
     HRESULT STDMETHODCALLTYPE GetUserCollectionWithPagingAsync( IInspectable *, UINT32, IInspectable ** ) override { return E_NOTIMPL; }
     HRESULT STDMETHODCALLTYPE ReportConsumableFulfillmentAsync( HSTRING, UINT32, GUID, IInspectable ** ) override { return E_NOTIMPL; }
     HRESULT STDMETHODCALLTYPE GetConsumableBalanceRemainingAsync( HSTRING, IInspectable ** ) override { return E_NOTIMPL; }
     HRESULT STDMETHODCALLTYPE AcquireStoreLicenseForOptionalPackageAsync( IInspectable *, IInspectable ** ) override { return E_NOTIMPL; }
     HRESULT STDMETHODCALLTYPE RequestPurchaseAsync( HSTRING, IInspectable ** ) override { return E_NOTIMPL; }
     HRESULT STDMETHODCALLTYPE RequestPurchaseWithPurchasePropertiesAsync( HSTRING, IInspectable *, IInspectable ** ) override { return E_NOTIMPL; }
-    HRESULT STDMETHODCALLTYPE GetAppAndOptionalStorePackageUpdatesAsync( IInspectable ** ) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE GetAppAndOptionalStorePackageUpdatesAsync( IInspectable **out ) override { return start_package_updates(out); }
     HRESULT STDMETHODCALLTYPE RequestDownloadStorePackageUpdatesAsync( IInspectable *, IInspectable ** ) override { return E_NOTIMPL; }
     HRESULT STDMETHODCALLTYPE RequestDownloadAndInstallStorePackageUpdatesAsync( IInspectable *, IInspectable ** ) override { return E_NOTIMPL; }
     HRESULT STDMETHODCALLTYPE RequestDownloadAndInstallStorePackagesAsync( IInspectable *, IInspectable ** ) override { return E_NOTIMPL; }
 };
 
 static StoreContext default_context;
+
+static void notify_verified_game_license( const XStoreGameLicense &license )
+{
+    default_context.notify_license( license );
+}
 
 /* Activation factory for Windows.Services.Store.StoreContext: IActivationFactory + statics. */
 class StoreContextFactory final : public IActivationFactory_, public IStoreContextStatics_
@@ -579,21 +615,21 @@ static StoreContextFactory factory;
 
 } // namespace nexus_store_context
 
-extern "C" HRESULT WINAPI DllGetActivationFactory( HSTRING class_id, void **out )
+template<std::size_t size>
+static bool store_runtime_class_matches( HSTRING class_id, const WCHAR (&expected)[size] )
 {
     UINT32 length;
     const WCHAR *name = WindowsGetStringRawBuffer( class_id, &length );
 
-    if ( !out ) return E_POINTER;
-    *out = nullptr;
-    static const WCHAR supported[] = L"Windows.Services.Store.StoreContext";
-    if ( !name || length != ARRAY_SIZE( supported ) - 1 ||
-         memcmp( name, supported, length * sizeof( WCHAR ) ) ) return CLASS_E_CLASSNOTAVAILABLE;
-    *out = static_cast<nexus_store_context::IActivationFactory_ *>( &nexus_store_context::factory );
-    return S_OK;
+    return name && length == size - 1 && !memcmp( name, expected, length * sizeof(WCHAR) );
 }
 
-extern "C" HRESULT WINAPI DllCanUnloadNow( void )
+HRESULT nexus_store_get_activation_factory( HSTRING class_id, void **out )
 {
-    return S_FALSE;
+    if ( !out ) return E_POINTER;
+    *out = nullptr;
+    if ( !store_runtime_class_matches( class_id, L"Windows.Services.Store.StoreContext" ) )
+        return CLASS_E_CLASSNOTAVAILABLE;
+    *out = static_cast<nexus_store_context::IActivationFactory_ *>( &nexus_store_context::factory );
+    return S_OK;
 }

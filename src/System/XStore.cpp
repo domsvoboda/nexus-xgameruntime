@@ -24,19 +24,24 @@
 #include "XStore.h"
 #include "XPackage.h"
 #include "../Runtime/Configuration.h"
+#include "../Runtime/LegacyStoreIdentity.h"
 #include "../Runtime/DlcDiagnostics.h"
 #include "Store/Bridge.h"
 #include <mutex>
 
 static const char *GetStoreProductId();
+static HRESULT store_updates_response( const char *, UINT16 );
 #include "Store/Entitled.h"
 #include "Store/Catalog.h"
 #include "Store/AssociatedProducts.h"
 #include "Store/PackageLicense.h"
 #include "Store/CanAcquireLicense.h"
 #include "Store/AddonLicense.h"
+#define NEXUS_STORE_ASYNC_NOTE(phase, hr) xodus_store_license_note(phase, hr)
 #include "Store/StoreContext.h"
 #include "Store/StoreContextLicense.h"
+#include "Store/LegacyCurrentApp.h"
+#include "Store/StorePackageUpdateQuery.h"
 
 HRESULT WINAPI XStoreImpl::XStoreCreateContext( const XUserHandle user, XStoreContextHandle *storeContextHandle )
 {
@@ -873,7 +878,8 @@ static std::once_flag storeConfigurationOnce;
 static const char *GetStoreProductId()
 {
     const auto config = nexus::GetGameConfiguration();
-    if ( !config || config->storeId.empty() ) return nullptr;
+    if ( !config ) return legacy_store_product_id();
+    if ( config->storeId.empty() ) return nullptr;
     std::call_once( storeConfigurationOnce,
                     [config]
                     {
