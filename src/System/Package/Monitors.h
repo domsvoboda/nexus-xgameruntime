@@ -115,6 +115,7 @@ static HRESULT installation_snapshot( struct installation_monitor *monitor, XPac
         for ( j = 0; j < snapshot->count; j++ )
         {
             struct installed_chunk *chunk = &snapshot->chunks[j];
+            if ( chunk->numeric_alias && selector->type != XPackageChunkSelectorType::Chunk ) continue;
             if ( selector->type == XPackageChunkSelectorType::Chunk
                      ? chunk->id == selector->chunkId
                      : chunks_contains( chunk->attributes[attribute], selector->language, attribute == 0 ) )

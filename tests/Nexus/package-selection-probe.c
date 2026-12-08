@@ -71,6 +71,69 @@ static void invalid_unselected(const char *bad)
     CHECK("invalid-unselected-metadata-rejected",FAILED(IXPackageImpl4_XPackageCreateInstallationMonitor(package,identifier,1,&s,0,NULL,&m))&&!m);
     write_file(layout_name,layout);
 }
+
+static void numeric_availability(UINT id,XPackageChunkAvailability expected)
+{
+    XPackageChunkSelector selector={0};XPackageChunkAvailability availability=(XPackageChunkAvailability)-1;
+    selector.type=XPackageChunkSelectorType_Chunk;selector.chunkId=id;
+    CHECK("alias-numeric-availability",IXPackageImpl4_XPackageFindChunkAvailability(package,identifier,1,&selector,&availability)==S_OK&&availability==expected);
+}
+
+static void numeric_alias_contracts(void)
+{
+    static const char *alias_layout="<Package><Chunk Id=\"2\" Languages=\"en-US\">"
+        "<FileGroup DestinationPath=\"\\\" Include=\"mergeA.bin\"/>"
+        "<FileGroup DestinationPath=\"\\\" Include=\"unrelated.bin\"/>"
+        "<FileGroup DestinationPath=\"\\\" Include=\"mergeB.bin\"/></Chunk>"
+        "<Chunk Id=\"3\"><FileGroup DestinationPath=\"\\\" Include=\"mergeC.bin\"/></Chunk></Package>";
+    static const char *sidecar="<Aliases xmlns=\"urn:nexus:wingdk-chunk-aliases:1\"><Alias Id=\"38\">"
+        "<Ref Group=\"2\" Index=\"0\" Path=\"mergeA.bin\" Bytes=\"3\"/>"
+        "<Ref Group=\"2\" Index=\"2\" Path=\"mergeB.bin\" Bytes=\"4\"/>"
+        "<Ref Group=\"3\" Index=\"0\" Path=\"mergeC.bin\" Bytes=\"5\"/>"
+        "</Alias></Aliases>";
+    static const WCHAR sidecar_name[]=L".nexus-wingdk-chunks.xml";
+    WCHAR layout_path[MAX_PATH], target[MAX_PATH];
+    XPackageChunkSelector numeric={0};
+    XPackageChunkSelector mixed[2]={0};
+    XPackageChunkAvailability availability;
+    XPackageInstallationMonitorHandle monitor;
+    write_file(layout_name,alias_layout);
+    write_file(sidecar_name,sidecar);
+    write_file(L"mergeA.bin","abc");write_file(L"mergeB.bin","abcd");write_file(L"mergeC.bin","abcde");
+    full_path(layout_name,layout_path);
+    selection(XPackageChunkSelectorType_Chunk,NULL,38,FALSE,0);
+    CHECK("alias-bound",SetEnvironmentVariableW(L"NEXUS_WINGDK_CHUNK_LAYOUT",layout_path));
+    selection(XPackageChunkSelectorType_Chunk,NULL,2,FALSE,0); /* unrelated member still missing */
+    selection(XPackageChunkSelectorType_Chunk,NULL,3,TRUE,5);
+    selection(XPackageChunkSelectorType_Chunk,NULL,314159,FALSE,0);
+    numeric_availability(2,XPackageChunkAvailability_Unavailable);
+    numeric_availability(3,XPackageChunkAvailability_Ready);
+    numeric_availability(38,XPackageChunkAvailability_Ready);
+    numeric_availability(314159,XPackageChunkAvailability_Unavailable);
+    numeric.type=XPackageChunkSelectorType_Chunk;numeric.chunkId=38;
+    monitor=create(1,&numeric);progress(monitor,TRUE,12);
+    full_path(L"mergeB.bin",target);CHECK("alias-remove-member",DeleteFileW(target));
+    CHECK("alias-refresh-missing",IXPackageImpl4_XPackageUpdateInstallationMonitor(package,monitor));progress(monitor,FALSE,0);
+    write_file(L"mergeB.bin","xyz");
+    CHECK("alias-refresh-short",IXPackageImpl4_XPackageUpdateInstallationMonitor(package,monitor));progress(monitor,FALSE,0);
+    numeric_availability(38,XPackageChunkAvailability_Unavailable);
+    mixed[0]=numeric;mixed[1].type=XPackageChunkSelectorType_Language;mixed[1].language="en-US";
+    CHECK("alias-mixed-does-not-hide-missing",IXPackageImpl4_XPackageFindChunkAvailability(package,identifier,2,mixed,&availability)==S_OK&&availability==XPackageChunkAvailability_Unavailable);
+    write_file(L"mergeB.bin","abcd");
+    CHECK("alias-refresh-restored",IXPackageImpl4_XPackageUpdateInstallationMonitor(package,monitor));progress(monitor,TRUE,12);
+    write_file(sidecar_name,"<Aliases xmlns=\"urn:nexus:wingdk-chunk-aliases:1\"><Alias Id=\"2\"/></Aliases>");
+    CHECK("alias-refresh-forged",IXPackageImpl4_XPackageUpdateInstallationMonitor(package,monitor));progress(monitor,FALSE,0);
+    numeric_availability(38,XPackageChunkAvailability_Unavailable);
+    close_monitor(monitor);
+    write_file(sidecar_name,sidecar);
+    write_file(layout_name,"not XML");
+    numeric_availability(38,XPackageChunkAvailability_Unavailable);
+    CHECK("alias-remove-layout",DeleteFileW(layout_path));
+    numeric_availability(38,XPackageChunkAvailability_Unavailable);
+    CHECK("alias-unbind",SetEnvironmentVariableW(L"NEXUS_WINGDK_CHUNK_LAYOUT",NULL));
+    write_file(layout_name,layout);
+}
+
 static void incomplete_contracts(void)
 {
     const UINT64 reg=strlen(config);
@@ -187,7 +250,7 @@ static void run_child(const char *mode)
         write_file(L"nx_common_probe.bin","share");CHECK("trace-restored",IXPackageImpl4_XPackageUpdateInstallationMonitor(package,m));progress(m,TRUE,strlen(config)+5+9+5);close_monitor(m);
     }
     else {
-        IXThreadingImpl *threading=NULL;contracts(); incomplete_contracts();
+        IXThreadingImpl *threading=NULL;contracts(); incomplete_contracts(); numeric_alias_contracts();
         CHECK("cadence-threading",query(&CLSID_XThreadingImpl,&IID_IXThreadingImpl,(void**)&threading)==S_OK&&threading);
         if(threading){cadence_contracts(threading);IXThreadingImpl_Release(threading);}
     }
