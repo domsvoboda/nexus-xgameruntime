@@ -14,7 +14,10 @@
 #include <xgamestreaming.h>
 #include <xgameui.h>
 #include <xgameerr.h>
+#include <xasyncprovider.h>
+#include <xnetworking.h>
 #include <atomic>
+#include <memory>
 #include <thread>
 
 namespace
@@ -76,6 +79,31 @@ template<class Interface> void CheckInterface( Module &module, REFCLSID clsid )
     static_cast<Interface *>( roundtrip )->Release();
     identity->Release();
     object->Release();
+}
+
+TEST( NexusOptionalProviders, PreferredUdpPortAgreesWithAsyncResult )
+{
+    Module module;
+    const auto release = []( IUnknown *provider ) { provider->Release(); };
+    std::unique_ptr<IXNetworkingImpl2, decltype( release )> network{
+        static_cast<IXNetworkingImpl2 *>( module.Query( CLSID_XNetworkingImpl, __uuidof( IXNetworkingImpl2 ) ) ),
+        release };
+    std::unique_ptr<IXThreadingImpl, decltype( release )> threads{
+        static_cast<IXThreadingImpl *>( module.Query( CLSID_XThreadingImpl, __uuidof( IXThreadingImpl ) ) ), release };
+    ASSERT_TRUE( network );
+    ASSERT_TRUE( threads );
+
+    UINT16 sync_port = 0xffff, async_port = 0xffff;
+    EXPECT_EQ( network->XNetworkingQueryPreferredLocalUdpMultiplayerPort( nullptr ), E_INVALIDARG );
+    ASSERT_EQ( network->XNetworkingQueryPreferredLocalUdpMultiplayerPort( &sync_port ), S_OK );
+    EXPECT_EQ( sync_port, 0 );
+
+    XAsyncBlock async{};
+    ASSERT_EQ( network->XNetworkingQueryPreferredLocalUdpMultiplayerPortAsync( &async ), S_OK );
+    ASSERT_EQ( threads->XAsyncGetStatus( &async, true ), S_OK );
+    EXPECT_EQ( network->XNetworkingQueryPreferredLocalUdpMultiplayerPortAsyncResult( &async, nullptr ), E_INVALIDARG );
+    ASSERT_EQ( network->XNetworkingQueryPreferredLocalUdpMultiplayerPortAsyncResult( &async, &async_port ), S_OK );
+    EXPECT_EQ( async_port, sync_port );
 }
 }
 
