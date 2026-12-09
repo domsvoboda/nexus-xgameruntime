@@ -65,10 +65,16 @@ try {
     if(fs.lstatSync(staged).isSymbolicLink() || hash(staged)!==before['xgameruntime.dll'])throw Error('Candidate staging failed');
     proof.staged={machine,sha256:hash(staged)};
 
-    const units = execute('unit', 'wine', [path.join(bin, 'test_xgameruntime.exe')], 120000);
+    // The caller supplies the dedicated Xvfb desktop. Opt in only this child
+    // after scrubbing inherited runtime settings; a skipped test is still fatal.
+    const units = execute('unit', 'wine', [path.join(bin, 'test_xgameruntime.exe')], 120000, [0], {
+        env: {NEXUS_TEST_NATIVE_MESSAGE_DIALOG: '1'},
+    });
     const match = units.match(/\[\s*PASSED\s*\]\s+(\d+) tests/);
     if (!match || Number(match[1]) < 83 || /\[\s*(SKIPPED|FAILED)\s*\]/.test(units))
         throw Error('Missing, skipped or failed C++ unit coverage');
+    if (!/^\[\s*OK\s*\]\s+NexusMessageDialog\.VisibleTextClickCloseAndAsyncCancellation\b/m.test(units))
+        throw Error('Missing passed native message dialog regression');
     for (const name of ['NexusAsyncResults.ReusedBlockLateCompletionLeavesANewerCallPending',
                         'NexusAsyncResults.ReusedBlockHandoffRaceCancelsOnlyTheOldCall'])
         if (!new RegExp('\\[\\s*OK\\s*\\]\\s+' + name.split('.').join('\\.') + '\\b').test(units))
