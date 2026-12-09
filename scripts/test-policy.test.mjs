@@ -490,6 +490,15 @@ test('async reused-block regressions require both exact test names and the raise
     assert.doesNotMatch(runner,/Number\(match\[1\]\) < 78/);
     assert.doesNotMatch(runner,/Number\(match\[1\]\) < 76/);
 });
+test('component check opts only the unit child into the mandatory native dialog test',()=>{
+    const runner=read('scripts/test-component.mjs');
+    assert.match(runner,/NEXUS_\|XGAMERUNTIME_.*delete env\[key\]/);
+    assert.match(runner,/const units = execute\('unit', 'wine', \[path\.join\(bin, 'test_xgameruntime\.exe'\)\], 120000, \[0\], \{\s*env: \{NEXUS_TEST_NATIVE_MESSAGE_DIALOG: '1'\}/);
+    assert.equal(runner.match(/NEXUS_TEST_NATIVE_MESSAGE_DIALOG/g)?.length,1);
+    assert.match(runner,/SKIPPED\|FAILED/);
+    assert.match(runner,/NexusMessageDialog\\\.VisibleTextClickCloseAndAsyncCancellation.*\.test\(units\)/);
+    assert.match(read('tests/Nexus/test_optional_providers.cpp'),/TEST\( NexusMessageDialog, VisibleTextClickCloseAndAsyncCancellation \)/);
+});
 test('WinRT-dependent privilege validation has a separate matching-engine gate',()=>{
     assert.match(read('scripts/test-user-contracts.mjs'),/PINNED_WINE_EXECUTABLE/);
     assert.match(read('scripts/test-user-contracts.mjs'),/user-privilege',1162/);
