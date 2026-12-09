@@ -192,20 +192,43 @@ HRESULT WINAPI XPackageImpl::XPackageGetUserLocale( SIZE_T localeSize, char *loc
     return S_OK;
 }
 
-/* Everything a title can ask about is already on disk.
- *
- * Chunks are how a package is installed in pieces, so a title can start before
- * the rest arrives and wait on what it still needs. Xodus extracts a package in
- * full before it can be launched, so every chunk is Ready and always was.
- * Refusing to say so leaves a title waiting for content that is already there:
- * Resident Evil 2 plays its publisher logos and then sits on a black screen. */
+/* Preserve the legacy result outside a host-bound WinGDK projection. Calling
+ * conventions unrelated to this projection have not been independently
+ * audited against installed content and native Gaming Services. */
 HRESULT WINAPI XPackageImpl::XPackageFindChunkAvailability( const char *packageIdentifier, UINT32 selectorCount,
                                                             XPackageChunkSelector *selectors,
                                                             XPackageChunkAvailability *availability )
 {
-
     if ( !availability ) return E_INVALIDARG;
     *availability = XPackageChunkAvailability::Ready;
+    if ( selectorCount && selectorCount <= CHUNKS_MAX && selectors &&
+         chunk_alias_bound_package( packageIdentifier ) &&
+         std::any_of( selectors, selectors + selectorCount,
+                      []( const XPackageChunkSelector &s ) { return s.type == XPackageChunkSelectorType::Chunk; } ) )
+    {
+        struct chunk_snapshot *snapshot;
+        /* Disappearing metadata cannot make a previously bound numeric
+         * selection ready. Non-numeric selectors retain the legacy behavior. */
+        *availability = XPackageChunkAvailability::Unavailable;
+        const HRESULT hr = chunks_load( packageIdentifier, FALSE, &snapshot, selectorCount, selectors );
+        if ( SUCCEEDED( hr ) )
+        {
+            if ( snapshot->numeric_projection_bound )
+            {
+                *availability = snapshot->registration;
+                for ( UINT i = 0; i < selectorCount; ++i )
+                {
+                    if ( selectors[i].type != XPackageChunkSelectorType::Chunk ) continue;
+                    const auto *end = snapshot->chunks + snapshot->count;
+                    const auto *chunk = std::find_if( snapshot->chunks, snapshot->chunks + snapshot->count,
+                        [&]( const installed_chunk &entry ) { return entry.id == selectors[i].chunkId; } );
+                    *availability = std::max( *availability, chunk == end ? XPackageChunkAvailability::Unavailable
+                                                                        : chunk->availability );
+                }
+            }
+            chunks_free( snapshot );
+        }
+    }
     return S_OK;
 }
 

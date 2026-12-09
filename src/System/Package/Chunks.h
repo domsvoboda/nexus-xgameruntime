@@ -15,6 +15,7 @@ struct chunk_group
     WCHAR pattern[MAX_PATH];
     UINT chunk;
     BOOL optional_launch_xvd;
+    UINT64 expected_bytes; /* Nonzero only for exact, package-bound alias members. */
 };
 
 struct chunk_file
@@ -29,12 +30,14 @@ struct installed_chunk
     UINT32 id;
     char *attributes[3]; /* language, tag, feature */
     XPackageChunkAvailability availability;
+    BOOL numeric_alias;
 };
 struct chunk_snapshot
 {
     UINT count, groups;
     XPackageChunkAvailability registration;
     BOOL track_sizes;
+    BOOL numeric_projection_bound;
     UINT file_count, file_capacity;
     struct chunk_file *files;
     UINT group_count, group_capacity;
@@ -303,6 +306,7 @@ static HRESULT chunks_files( const WCHAR *root, xmlNodePtr chunk, struct chunk_s
         wcscpy( group->pattern, pattern );
         group->chunk = chunk_index;
         group->optional_launch_xvd = optional;
+        group->expected_bytes = 0;
     }
     return S_OK;
 }
@@ -385,11 +389,12 @@ static HRESULT chunks_inspect_group( struct chunk_snapshot *snapshot, UINT index
         else
         {
             hr = S_OK;
-            if ( snapshot->track_sizes )
+            if ( snapshot->track_sizes || group->expected_bytes )
             {
-                if ( !GetFileSizeEx( readable, &size ) || size.QuadPart < 0 )
+                if ( !GetFileSizeEx( readable, &size ) || size.QuadPart < 0 ||
+                     ( group->expected_bytes && static_cast<UINT64>( size.QuadPart ) != group->expected_bytes ) )
                     *availability = XPackageChunkAvailability::Unavailable;
-                else
+                else if ( snapshot->track_sizes )
                     hr = chunks_record_file( snapshot, group->chunk, file, size.QuadPart );
             }
             CloseHandle( readable );
@@ -517,6 +522,8 @@ static BOOL chunks_selected( const struct installed_chunk *chunk, UINT32 count,
     return FALSE;
 }
 
+#include "ChunkAliases.h"
+
 static HRESULT chunks_load( const char *identifier, BOOL track_sizes, struct chunk_snapshot **out,
                             UINT32 selector_count = 0, const XPackageChunkSelector *selectors = NULL )
 {
@@ -602,6 +609,9 @@ static HRESULT chunks_load( const char *identifier, BOOL track_sizes, struct chu
                                         chunks_selected( &snapshot->chunks[i], selector_count, selectors ),
                                         extracted_layout ) ) )
             goto done;
+    if ( selector_count && !extracted_layout &&
+         FAILED( hr = chunks_attach_aliases( path, file, snapshot, chunk_nodes, selector_count, selectors ) ) )
+        goto done;
     if ( FAILED( hr = chunks_inspect_files( snapshot ) ) ) goto done;
     *out = snapshot;
     snapshot = NULL;
