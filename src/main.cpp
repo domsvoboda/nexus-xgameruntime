@@ -155,7 +155,11 @@ HRESULT WINAPI QueryApiImpl( REFCLSID clsid, REFIID iid, void **out )
         return hr;
     }
     if ( IsEqualGUID( clsid, CLSID_XGameUiImpl ) )
-        return GetGameUiInterface()->QueryInterface( iid, out );
+    {
+        /* Legacy GDK clients use the class GUID as the IID for the default UI interface. */
+        const IID &requested = IsEqualGUID( iid, CLSID_XGameUiImpl ) ? IID_IXGameUiImpl4 : iid;
+        return GetGameUiInterface()->QueryInterface( requested, out );
+    }
     if ( IsEqualGUID( clsid, CLSID_XGameRuntimeFeatureImpl ) )
         return GetGameRuntimeFeatureInterface()->QueryInterface( iid, out );
     if ( IsEqualGUID( clsid, CLSID_XDisplayImpl ) )

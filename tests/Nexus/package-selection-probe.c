@@ -97,11 +97,22 @@ static void numeric_alias_contracts(void)
     XPackageChunkSelector mixed[2]={0};
     XPackageChunkAvailability availability;
     XPackageInstallationMonitorHandle monitor;
+    /* A placeholder is not proof of absence. A declared layout is. */
+    write_file(layout_name,"<Package/>");
+    numeric_availability(2,XPackageChunkAvailability_Ready);
+    write_file(layout_name,"<Package><Chunk Id=\"Registration\"><FileGroup SourcePath=\".\" Include=\"MicrosoftGame.config\"/></Chunk></Package>");
+    numeric_availability(2,XPackageChunkAvailability_Ready);
+    write_file(layout_name,"<Package><Chunk Id=\"1000\"/></Package>");
+    numeric_availability(2,XPackageChunkAvailability_Unavailable);
+    numeric_availability(3,XPackageChunkAvailability_Unavailable);
+    numeric_availability(1000,XPackageChunkAvailability_Ready);
     write_file(layout_name,alias_layout);
     write_file(sidecar_name,sidecar);
     write_file(L"mergeA.bin","abc");write_file(L"mergeB.bin","abcd");write_file(L"mergeC.bin","abcde");
     full_path(layout_name,layout_path);
     selection(XPackageChunkSelectorType_Chunk,NULL,38,FALSE,0);
+    numeric_availability(3,XPackageChunkAvailability_Ready); /* Declared without projection. */
+    numeric_availability(38,XPackageChunkAvailability_Unavailable); /* Not declared or bound yet. */
     CHECK("alias-bound",SetEnvironmentVariableW(L"NEXUS_WINGDK_CHUNK_LAYOUT",layout_path));
     selection(XPackageChunkSelectorType_Chunk,NULL,2,FALSE,0); /* unrelated member still missing */
     selection(XPackageChunkSelectorType_Chunk,NULL,3,TRUE,5);
@@ -131,6 +142,8 @@ static void numeric_alias_contracts(void)
     CHECK("alias-remove-layout",DeleteFileW(layout_path));
     numeric_availability(38,XPackageChunkAvailability_Unavailable);
     CHECK("alias-unbind",SetEnvironmentVariableW(L"NEXUS_WINGDK_CHUNK_LAYOUT",NULL));
+    write_file(layout_name,alias_layout);
+    numeric_availability(38,XPackageChunkAvailability_Unavailable); /* Detached hint cannot authorize it. */
     write_file(layout_name,layout);
 }
 
