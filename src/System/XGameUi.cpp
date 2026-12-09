@@ -22,22 +22,7 @@
 #include "XGameUi.h"
 #include "GameInvite/Events.h"
 
-HRESULT WINAPI XGameUiImpl::XGameUiShowMessageDialogAsync( XAsyncBlock *async, const char *titleText,
-                                                           const char *contentText, const char *firstButtonText,
-                                                           const char *secondButtonText, const char *thirdButtonText,
-                                                           XGameUiMessageDialogButton defaultButton,
-                                                           XGameUiMessageDialogButton cancelButton )
-{
-    ( void )0;
-    return E_NOTIMPL;
-}
-
-HRESULT WINAPI XGameUiImpl::XGameUiShowMessageDialogResult( XAsyncBlock *async,
-                                                            XGameUiMessageDialogButton *resultButton )
-{
-    ( void )0;
-    return E_NOTIMPL;
-}
+#include "MessageDialog.inc"
 
 HRESULT WINAPI XGameUiImpl::XGameUiShowSendGameInviteAsync( XAsyncBlock *async, XUserHandle requestingUser,
                                                             const char *sessionConfigurationId,
