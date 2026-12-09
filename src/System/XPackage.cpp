@@ -192,9 +192,8 @@ HRESULT WINAPI XPackageImpl::XPackageGetUserLocale( SIZE_T localeSize, char *loc
     return S_OK;
 }
 
-/* Preserve the legacy result outside a host-bound WinGDK projection. Calling
- * conventions unrelated to this projection have not been independently
- * audited against installed content and native Gaming Services. */
+/* Host-bound WinGDK projections take precedence. Without a projection, keep
+ * legacy results except for a single numeric ID absent from a verified layout. */
 HRESULT WINAPI XPackageImpl::XPackageFindChunkAvailability( const char *packageIdentifier, UINT32 selectorCount,
                                                             XPackageChunkSelector *selectors,
                                                             XPackageChunkAvailability *availability )
@@ -228,6 +227,33 @@ HRESULT WINAPI XPackageImpl::XPackageFindChunkAvailability( const char *packageI
             }
             chunks_free( snapshot );
         }
+    }
+    else if ( selectorCount == 1 && selectors && packageIdentifier )
+    {
+        const DWORD last_error = GetLastError();
+        XPackageChunkSelector selector{};
+        SIZE_T bytes = 0;
+        char identifier[33];
+        if ( ReadProcessMemory( GetCurrentProcess(), selectors, &selector, sizeof( selector ), &bytes ) &&
+             bytes == sizeof( selector ) && selector.type == XPackageChunkSelectorType::Chunk &&
+             ReadProcessMemory( GetCurrentProcess(), packageIdentifier, identifier, sizeof( identifier ), &bytes ) &&
+             bytes == sizeof( identifier ) && !identifier[32] )
+        {
+            struct chunk_snapshot *snapshot = nullptr;
+            if ( SUCCEEDED( chunks_load( identifier, FALSE, &snapshot, 1, &selector ) ) )
+            {
+                const auto *begin = snapshot->chunks;
+                const auto *end = begin + snapshot->count;
+                /* Empty or registration-only metadata does not establish a numeric inventory. */
+                if ( snapshot->count && !snapshot->numeric_projection_bound &&
+                     std::none_of( begin, end, [&]( const installed_chunk &entry ) {
+                         return entry.id == selector.chunkId;
+                     } ) )
+                    *availability = XPackageChunkAvailability::Unavailable;
+                chunks_free( snapshot );
+            }
+        }
+        SetLastError( last_error );
     }
     return S_OK;
 }
