@@ -135,6 +135,171 @@ TEST( NexusOptional, EveryVersionReturnsOwnedActualCppInterfaces )
     CheckInterface<IXGameUiImpl4>( module, CLSID_XGameUiImpl );
 }
 
+TEST( NexusOptionalAbi, XGameUiLegacyClassIdReturnsOwnedDefaultInterface )
+{
+    Module module;
+    const auto release = []( IUnknown *provider ) { provider->Release(); };
+    std::unique_ptr<IXGameUiImpl4, decltype( release )> versioned{
+        static_cast<IXGameUiImpl4 *>( module.Query( CLSID_XGameUiImpl, IID_IXGameUiImpl4 ) ), release };
+    ASSERT_TRUE( versioned );
+    const auto references = versioned->AddRef();
+    versioned->Release();
+
+    void *result = nullptr;
+    ASSERT_EQ( module.Query( CLSID_XGameUiImpl, CLSID_XGameUiImpl, &result ), S_OK );
+    std::unique_ptr<IXGameUiImpl4, decltype( release )> legacy{ static_cast<IXGameUiImpl4 *>( result ), release };
+    ASSERT_EQ( legacy.get(), versioned.get() );
+    EXPECT_EQ( versioned->AddRef(), references + 1 );
+    versioned->Release();
+
+    // The Windows thunk dispatches XGameUiSetUiCallbacks at slot 42 (x64 offset 0x150).
+    // Discovery yields the real provider; unsupported UI operations still report failure.
+    using SetUiCallbacks = HRESULT( WINAPI * )( void *, const XGameUiUiCallbacks *, BOOLEAN );
+    const auto table = *reinterpret_cast<void ***>( legacy.get() );
+    EXPECT_EQ( reinterpret_cast<SetUiCallbacks>( table[42] )( legacy.get(), nullptr, false ), E_NOTIMPL );
+
+    EXPECT_EQ( module.Query( CLSID_XGameUiImpl, CLSID_XGameUiImpl, nullptr ), E_POINTER );
+    result = reinterpret_cast<void *>( 1 );
+    EXPECT_EQ( module.Query( CLSID_XGameUiImpl, __uuidof( IInspectable ), &result ), E_NOINTERFACE );
+    EXPECT_EQ( result, nullptr );
+    result = reinterpret_cast<void *>( 1 );
+    EXPECT_EQ( legacy->QueryInterface( CLSID_XGameUiImpl, &result ), E_NOINTERFACE );
+    EXPECT_EQ( result, nullptr );
+    legacy.reset();
+    EXPECT_EQ( versioned->AddRef(), references );
+    versioned->Release();
+}
+
+TEST( NexusMessageDialog, ValidatesInputsAndCancelsBeforeShowing )
+{
+    Module module;
+    const auto release = []( IUnknown *provider ) { provider->Release(); };
+    std::unique_ptr<IXGameUiImpl4, decltype( release )> ui{
+        static_cast<IXGameUiImpl4 *>( module.Query( CLSID_XGameUiImpl, CLSID_XGameUiImpl ) ), release };
+    std::unique_ptr<IXThreadingImpl, decltype( release )> threads{
+        static_cast<IXThreadingImpl *>( module.Query( CLSID_XThreadingImpl, IID_IXThreadingImpl ) ), release };
+    ASSERT_TRUE( ui );
+    ASSERT_TRUE( threads );
+    using Button = XGameUiMessageDialogButton;
+    XAsyncBlock async{};
+    auto result = Button::Third;
+    EXPECT_EQ( ui->XGameUiShowMessageDialogResult( &async, &result ), E_INVALIDARG );
+    EXPECT_EQ( ui->XGameUiShowMessageDialogAsync( &async, "", "Body", "Yes", nullptr, nullptr,
+        Button::Second, Button::First ), E_INVALIDARG );
+    EXPECT_EQ( ui->XGameUiShowMessageDialogAsync( &async, "", "\xff", nullptr, nullptr, nullptr,
+        Button::First, Button::First ), E_INVALIDARG );
+    ASSERT_EQ( threads->XTaskQueueCreate( XTaskQueueDispatchMode::Manual, XTaskQueueDispatchMode::Immediate,
+                                          &async.queue ), S_OK );
+    const HRESULT start = ui->XGameUiShowMessageDialogAsync( &async, "Test", "Body", nullptr, nullptr, nullptr,
+        Button::First, Button::First );
+    EXPECT_EQ( start, S_OK );
+    if ( SUCCEEDED( start ) )
+    {
+        EXPECT_EQ( ui->XGameUiShowMessageDialogResult( &async, &result ), E_PENDING );
+        threads->XAsyncCancel( &async );
+        EXPECT_TRUE( threads->XTaskQueueDispatch( async.queue, XTaskQueuePort::Work, 2000 ) );
+        EXPECT_EQ( threads->XAsyncGetStatus( &async, false ), E_ABORT );
+        EXPECT_EQ( ui->XGameUiShowMessageDialogResult( &async, &result ), E_ABORT );
+    }
+    EXPECT_EQ( result, Button::Third );
+    threads->XTaskQueueCloseHandle( async.queue );
+}
+
+namespace
+{
+constexpr wchar_t message_test_title[] = L"Nexus XGameUi fixture";
+BOOL CALLBACK find_message_test_window( HWND window, LPARAM data )
+{
+    DWORD pid{};
+    wchar_t title[64]{};
+    GetWindowThreadProcessId( window, &pid );
+    if ( pid == GetCurrentProcessId() && IsWindowVisible( window ) &&
+         GetWindowTextW( window, title, 64 ) && wcscmp( title, message_test_title ) == 0 )
+    {
+        *reinterpret_cast<HWND *>( data ) = window;
+        return FALSE;
+    }
+    return TRUE;
+}
+}
+
+TEST( NexusMessageDialog, VisibleTextClickCloseAndAsyncCancellation )
+{
+    if ( !GetEnvironmentVariableW( L"NEXUS_TEST_NATIVE_MESSAGE_DIALOG", nullptr, 0 ) )
+        GTEST_SKIP() << "Requires a dedicated Wine desktop";
+    Module module;
+    const auto release = []( IUnknown *provider ) { provider->Release(); };
+    std::unique_ptr<IXGameUiImpl4, decltype( release )> ui{
+        static_cast<IXGameUiImpl4 *>( module.Query( CLSID_XGameUiImpl, CLSID_XGameUiImpl ) ), release };
+    std::unique_ptr<IXThreadingImpl, decltype( release )> threads{
+        static_cast<IXThreadingImpl *>( module.Query( CLSID_XThreadingImpl, IID_IXThreadingImpl ) ), release };
+    ASSERT_TRUE( ui );
+    ASSERT_TRUE( threads );
+    using Button = XGameUiMessageDialogButton;
+    enum { SelectSecond, CloseThird, CancelPending, SelectOnly, CloseWithoutCancel };
+    for ( int mode = SelectSecond; mode <= CloseWithoutCancel; ++mode )
+    {
+        SCOPED_TRACE( mode );
+        const bool single = mode == SelectOnly || mode == CloseWithoutCancel;
+        XAsyncBlock async{};
+        ASSERT_EQ( threads->XTaskQueueCreate( XTaskQueueDispatchMode::ThreadPool, XTaskQueueDispatchMode::Immediate,
+                                              &async.queue ), S_OK );
+        char content[] = "\xc4\x8c" "esky";
+        const HRESULT start = ui->XGameUiShowMessageDialogAsync( &async, "Nexus XGameUi fixture", content,
+            "Yes", single ? nullptr : "Details", single ? nullptr : "Leave", Button::First,
+            single ? Button::Second : Button::Third );
+        EXPECT_EQ( start, S_OK );
+        if ( SUCCEEDED( start ) )
+        {
+            content[0] = 'Z'; // The dialog must own a copy of the input.
+            HWND window{};
+            const auto deadline = GetTickCount64() + 5000;
+            do
+            {
+                EnumWindows( find_message_test_window, reinterpret_cast<LPARAM>( &window ) );
+                if ( window || threads->XAsyncGetStatus( &async, false ) != E_PENDING ) break;
+                Sleep( 10 );
+            } while ( GetTickCount64() < deadline );
+
+            EXPECT_NE( window, nullptr );
+            if ( window )
+            {
+                wchar_t text[64]{};
+                const HWND body = FindWindowExW( window, nullptr, L"Edit", nullptr );
+                EXPECT_GT( GetWindowTextW( body, text, 64 ), 0 );
+                EXPECT_STREQ( text, L"\x010c" L"esky" );
+                const HWND second = GetDlgItem( window, 101 );
+                if ( single )
+                    EXPECT_EQ( second, nullptr );
+                else
+                {
+                    EXPECT_GT( GetWindowTextW( second, text, 64 ), 0 );
+                    EXPECT_STREQ( text, L"Details" );
+                }
+                EXPECT_EQ( threads->XAsyncGetStatus( &async, false ), E_PENDING );
+                const HWND button = mode == SelectSecond ? second : mode == SelectOnly ? GetDlgItem( window, 100 ) : nullptr;
+                if ( button ) EXPECT_TRUE( PostMessageW( button, BM_CLICK, 0, 0 ) );
+                else if ( mode == CloseThird || mode == CloseWithoutCancel ) EXPECT_TRUE( PostMessageW( window, WM_CLOSE, 0, 0 ) );
+                else threads->XAsyncCancel( &async );
+            }
+            else threads->XAsyncCancel( &async );
+
+            const auto finish = GetTickCount64() + 3000;
+            while ( threads->XAsyncGetStatus( &async, false ) == E_PENDING && GetTickCount64() < finish ) Sleep( 10 );
+            if ( threads->XAsyncGetStatus( &async, false ) == E_PENDING ) threads->XAsyncCancel( &async );
+            const HRESULT expected = mode == CancelPending || mode == CloseWithoutCancel ? E_ABORT : S_OK;
+            EXPECT_EQ( threads->XAsyncGetStatus( &async, true ), expected );
+            if ( window ) EXPECT_FALSE( IsWindow( window ) );
+            auto result = Button::Third;
+            EXPECT_EQ( ui->XGameUiShowMessageDialogResult( &async, &result ), expected );
+            EXPECT_EQ( result, mode == SelectSecond ? Button::Second : mode == SelectOnly ? Button::First : Button::Third );
+            constexpr auto result_already_consumed = static_cast<HRESULT>( 0x8000000e ); // E_ILLEGAL_METHOD_CALL
+            if ( expected == S_OK ) EXPECT_EQ( ui->XGameUiShowMessageDialogResult( &async, &result ), result_already_consumed );
+        }
+        threads->XTaskQueueCloseHandle( async.queue );
+    }
+}
+
 TEST( NexusOptional, DisplayAndLauncherShareCanonicalIUnknown )
 {
     Module module;
@@ -857,14 +1022,14 @@ TEST( NexusOptionalAbi, IXGameUiImpl4OriginalSlotsRemainCallable )
                                  const char *firstButtonText, const char *secondButtonText, const char *thirdButtonText,
                                  XGameUiMessageDialogButton defaultButton, XGameUiMessageDialogButton cancelButton );
         auto call = reinterpret_cast<Function>( table[3] );
-        EXPECT_EQ( call( object, {}, {}, {}, {}, {}, {}, {}, {} ), E_NOTIMPL );
+        EXPECT_EQ( call( object, {}, {}, {}, {}, {}, {}, {}, {} ), E_INVALIDARG );
     }
     {
         // Frozen original C table slot 4: x_game_ui_XGameUiShowMessageDialogResult
         using Function =
             HRESULT( WINAPI * )( void *self, XAsyncBlock *async, XGameUiMessageDialogButton *resultButton );
         auto call = reinterpret_cast<Function>( table[4] );
-        EXPECT_EQ( call( object, {}, {} ), E_NOTIMPL );
+        EXPECT_EQ( call( object, {}, {} ), E_INVALIDARG );
     }
     {
         // Frozen original C table slot 5: x_game_ui_XGameUiShowSendGameInviteAsync
