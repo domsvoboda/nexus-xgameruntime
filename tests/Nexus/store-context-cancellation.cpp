@@ -28,6 +28,19 @@ namespace nexus
 const GameConfiguration *GetGameConfiguration() noexcept { static GameConfiguration value; return &value; }
 }
 UINT64 xuser_get_xuid(XUserHandle) { return 1; }
+BOOL xuser_current_account_binding(UINT64 *, char store[17], char xbox[17])
+{
+    if (store) memcpy(store, "S000000000000001", 17);
+    if (xbox) memcpy(xbox, "X000000000000001", 17);
+    return store && xbox;
+}
+UINT64 xuser_identity_generation(void) { return 1; }
+HRESULT xodus_store_license_session_binding(char **binding)
+{
+    if (!binding) return E_INVALIDARG;
+    *binding = strdup("license:fixture:");
+    return *binding ? S_OK : E_OUTOFMEMORY;
+}
 static const char *GetStoreProductId() { return store_id; }
 struct store_collection_metadata;
 HRESULT xodus_store_license_body(const char **, SIZE_T, const char *, char **out, BOOL)

@@ -675,6 +675,7 @@ static HRESULT entitled_fetch( const char *request, LONG *canceled, struct entit
     receipt_certificate_cache certificate_cache = {};
     UINT32 count = 0, license_count = 0, i, j, batch;
     UINT64 kinds, expiry, inventory_expiry = UINT64_MAX, receipt_expiry = UINT64_MAX, proof_until = 0;
+    char session_binding[257] = { 0 };
     ULONGLONG deadline = GetTickCount64() + 120000;
     char number[32];
     HRESULT hr = E_UNEXPECTED, com = CoInitializeEx( NULL, COINIT_MULTITHREADED );
@@ -758,6 +759,18 @@ static HRESULT entitled_fetch( const char *request, LONG *canceled, struct entit
             hr = receipt_inventory( claim, ( const char ** )ids, count, licenses, &license_count, &inventory_expiry );
             if ( SUCCEEDED( hr ) && include_collection_data )
                 hr = receipt_apply_collection( &collection, ( const char ** )ids, count, licenses, license_count );
+            if ( SUCCEEDED( hr ) )
+            {
+                if ( collection.session_binding[0] )
+                {
+                    if ( session_binding[0] && strcmp( session_binding, collection.session_binding ) )
+                        hr = E_ABORT;
+                    else
+                        strcpy( session_binding, collection.session_binding );
+                }
+                else if ( session_binding[0] )
+                    hr = E_ABORT;
+            }
             xodus_store_license_note( "store-entitled-inventory", hr );
         }
         if ( claim ) ( claim )->Release();
@@ -796,7 +809,11 @@ static HRESULT entitled_fetch( const char *request, LONG *canceled, struct entit
         }
         hr = size <= 60000 ? entitled_parse( ( char * )bytes, size, out )
                            : HRESULT_FROM_WIN32( ERROR_INSUFFICIENT_BUFFER );
-        if ( SUCCEEDED( hr ) ) ( *out )->proof_until = proof_until;
+        if ( SUCCEEDED( hr ) )
+        {
+            ( *out )->proof_until = proof_until;
+            memcpy( ( *out )->session_binding, session_binding, sizeof( session_binding ) );
+        }
         xmlFree( bytes );
     }
 done:

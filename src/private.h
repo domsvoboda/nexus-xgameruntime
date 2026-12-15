@@ -90,6 +90,8 @@ extern IXUserImpl *x_user_impl;
 extern IXUserDeviceImpl *x_user_device_impl;
 extern "C" HRESULT WINAPI QueryApiImpl( REFCLSID clsid, REFIID iid, void **out );
 UINT64 xuser_get_xuid( XUserHandle user );
+BOOL xuser_current_account_binding( UINT64 *xuid, char store[17], char xbox[17] );
+UINT64 xuser_identity_generation( void );
 BOOL xuser_is_current_user( XUserHandle user );
 HRESULT xuser_device_authorization( XUserHandle user, const char *relyingParty, char **auth );
 HRESULT xuser_signed_request( XUserHandle user, const char *method, const char *url, const char *auth, const char *extraHeaders,

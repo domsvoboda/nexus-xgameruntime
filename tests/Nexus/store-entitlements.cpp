@@ -38,6 +38,30 @@ UINT64 xuser_get_xuid( XUserHandle user )
 {
     return 1;
 }
+static UINT64 fixture_account_generation = 1;
+static const char fixture_store_account[] = "S000000000000001";
+static const char fixture_xbox_account[] = "X000000000000001";
+static const char fixture_session_binding[] = "license:fixture:";
+BOOL xuser_current_account_binding( UINT64 *xuid, char store[17], char xbox[17] )
+{
+    if ( !xuid || !store || !xbox ) return FALSE;
+    *xuid = 1;
+    memcpy( store, fixture_store_account, 17 );
+    memcpy( xbox, fixture_xbox_account, 17 );
+    return TRUE;
+}
+UINT64 xuser_identity_generation( void )
+{
+    return fixture_account_generation;
+}
+HRESULT xodus_store_license_session_binding( char **binding )
+{
+    if ( !binding ) return E_INVALIDARG;
+    *binding = ( char * )malloc( sizeof( fixture_session_binding ) );
+    if ( !*binding ) return E_OUTOFMEMORY;
+    memcpy( *binding, fixture_session_binding, sizeof( fixture_session_binding ) );
+    return S_OK;
+}
 static bool certificate_mode, certificate_stage_only, certificate_tamper;
 static HCRYPTPROV certificate_provider;
 static char certificate_id[41];
@@ -3492,6 +3516,61 @@ static void test_collection_metadata()
     }
 }
 
+static void test_prefetch_helpers()
+{
+    struct entitled_snapshot snapshot = {};
+    XStoreProduct product = {};
+    const char *one[] = { "B00000000001" };
+    const char *two[] = { "B00000000001", "B00000000002" };
+    struct entitled_snapshot *got;
+    snapshot.refs = 1;
+    snapshot.products = &product;
+    snapshot.valid_until = time( NULL ) + 60;
+    snapshot.proof_until = time( NULL ) + 60;
+    xstore_prefetch_state.started = 1;
+    xstore_prefetch_state.finished = 1;
+    xstore_prefetch_state.snapshot = &snapshot;
+    xstore_prefetch_state.covered_count = 1;
+    memcpy( xstore_prefetch_state.covered[0], "B00000000001", 13 );
+    xstore_prefetch_state.discovery_complete = FALSE;
+    xstore_prefetch_state.bound_xuid = 1;
+    xstore_prefetch_state.bound_generation = fixture_account_generation;
+    memcpy( xstore_prefetch_state.bound_store, fixture_store_account, 17 );
+    memcpy( xstore_prefetch_state.bound_xbox, fixture_xbox_account, 17 );
+    strcpy( xstore_prefetch_state.bound_session, fixture_session_binding );
+    got = xstore_prefetch_acquire();
+    CHECK( "prefetch-acquire-reference",
+           got == &snapshot && InterlockedCompareExchange( &snapshot.refs, 0, 0 ) == 2 );
+    if ( got ) entitled_snapshot_release( got );
+    got = xstore_prefetch_query_snapshot( one, 1 );
+    CHECK( "prefetch-query-covered", got == &snapshot );
+    if ( got ) entitled_snapshot_release( got );
+    got = xstore_prefetch_query_snapshot( two, 2 );
+    CHECK( "prefetch-query-uncovered-fallback", got == NULL );
+    xstore_prefetch_state.discovery_complete = TRUE;
+    got = xstore_prefetch_query_snapshot( two, 2 );
+    CHECK( "prefetch-query-uncovered-still-live", got == NULL );
+    snapshot.valid_until = time( NULL ) - 1;
+    got = xstore_prefetch_acquire();
+    CHECK( "prefetch-expired-window", got == NULL );
+    snapshot.valid_until = time( NULL ) + 60;
+    fixture_account_generation++;
+    got = xstore_prefetch_query_snapshot( one, 1 );
+    CHECK( "prefetch-session-binding-mismatch", got == NULL );
+    fixture_account_generation--;
+    xstore_prefetch_state.bound_session[0] = 'X';
+    got = xstore_prefetch_query_snapshot( one, 1 );
+    CHECK( "prefetch-backend-session-mismatch", got == NULL );
+    strcpy( xstore_prefetch_state.bound_session, fixture_session_binding );
+    xstore_prefetch_state.started = 0;
+    xstore_prefetch_state.finished = 0;
+    xstore_prefetch_state.snapshot = NULL;
+    xstore_prefetch_state.covered_count = 0;
+    xstore_prefetch_state.discovery_complete = FALSE;
+    xstore_prefetch_state.bound_xuid = 0;
+    xstore_prefetch_state.bound_generation = 0;
+}
+
 static void test_base_package_license();
 int main( int argc, char **argv )
 {
@@ -3571,6 +3650,7 @@ int main( int argc, char **argv )
         return failures ? 1 : 0;
     }
     test_store_time_abi();
+    test_prefetch_helpers();
     if ( argc == 2 && !strcmp( argv[1], "--store-time-abi" ) )
     {
         const auto status = RoInitialize( RO_INIT_MULTITHREADED );

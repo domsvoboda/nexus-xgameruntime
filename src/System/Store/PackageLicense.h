@@ -424,6 +424,52 @@ static HRESULT WINAPI package_license_provider( XAsyncOp op, const XAsyncProvide
     case XAsyncOp::DoWork:
         if ( InterlockedCompareExchange( &context->started, 1, 0 ) ) return E_PENDING;
         if ( InterlockedCompareExchange( &context->canceled, 0, 0 ) ) return E_ABORT;
+        {
+            struct entitled_snapshot *prefetched = xstore_prefetch_acquire();
+            if ( prefetched )
+            {
+                if ( InterlockedCompareExchange( &context->canceled, 0, 0 ) )
+                {
+                    entitled_snapshot_release( prefetched );
+                    ( context->threading )->XAsyncComplete( data->async, E_ABORT, 0 );
+                    return S_OK;
+                }
+                /* The prefetched snapshot is the same signed receipt the
+                 * live worker would verify. Only the proof-bound license
+                 * paths may answer from it; an absent or unowned product
+                 * falls back to the live request below. */
+                hr = context->durable
+                         ? durable_license_from_snapshot( prefetched, context->store, context->threading,
+                                                          &context->license )
+                         : context->base_game
+                               ? base_package_license_from_snapshot( prefetched, context->store, context->threading,
+                                                                     &context->license )
+                               : package_license_from_snapshot( prefetched, context->store, context->threading,
+                                                                &context->license );
+                entitled_snapshot_release( prefetched );
+                if ( InterlockedCompareExchange( &context->canceled, 0, 0 ) )
+                {
+                    if ( context->license )
+                    {
+                        package_license_dispose( context->license );
+                        context->license = NULL;
+                    }
+                    ( context->threading )->XAsyncComplete( data->async, E_ABORT, 0 );
+                    return S_OK;
+                }
+                if ( SUCCEEDED( hr ) )
+                {
+                    xodus_store_license_note( "store-package-license-prefetched", S_OK );
+                    ( context->threading )->XAsyncComplete( data->async, S_OK, sizeof( void * ) );
+                    return S_OK;
+                }
+                if ( context->license )
+                {
+                    package_license_dispose( context->license );
+                    context->license = NULL;
+                }
+            }
+        }
         context->async = data->async;
         InterlockedIncrement( &context->refs );
         if ( !( worker = CreateThread( NULL, 0, package_license_acquire_worker, context, 0, NULL ) ) )

@@ -145,6 +145,9 @@ static void auth_metadata( const char *phase, XUserHandle user, HRESULT hr, DWOR
                                           "store-entitled-receipt",
                                           "store-entitled-inventory",
                                           "store-entitled-metadata",
+                                          "store-prefetch-owned",
+                                          "store-catalog-prefetched",
+                                          "store-package-license-prefetched",
                                           "init-default-begin",
                                           "init-default-end",
                                           "init-default-parse",
@@ -403,6 +406,27 @@ HRESULT xodus_store_license_xml( const char *request, SIZE_T request_size, char 
             free( *token );
             *token = NULL;
         }
+        else if ( metadata )
+        {
+            char *binding = xml_child_content( root, "SessionBinding" );
+            if ( binding && ( !*binding || strlen( binding ) >= sizeof( metadata->session_binding ) ) )
+            {
+                free( binding );
+                binding = NULL;
+                hr = E_UNEXPECTED;
+            }
+            if ( SUCCEEDED( hr ) && binding )
+            {
+                strcpy( metadata->session_binding, binding );
+                free( binding );
+            }
+            else if ( FAILED( hr ) )
+            {
+                SecureZeroMemory( *token, strlen( *token ) );
+                free( *token );
+                *token = NULL;
+            }
+        }
     }
 cleanup:
     auth_metadata( "store-license", NULL, hr, 0, FALSE, FALSE );
@@ -421,6 +445,64 @@ HRESULT xodus_store_license_xml( const char *request, SIZE_T request_size, char 
                                 LONG *canceled, ULONGLONG entitlement_deadline )
 {
     return xodus_store_license_xml( request, request_size, token, canceled, entitlement_deadline, nullptr );
+}
+
+/* Read the backend's current license-session binding with a local, no-network
+ * request. Older services reject the private request; callers then fall back
+ * to the ordinary live Store path instead of trusting an unbound snapshot. */
+HRESULT xodus_store_license_session_binding( char **binding )
+{
+    static const char request[] = "<StoreLicenseSessionRequest/>";
+    char *response = NULL, *code = NULL, *end;
+    UINT16 response_size = 0;
+    xmlDocPtr doc = NULL;
+    xmlNodePtr root;
+    HRESULT hr;
+    unsigned long value;
+
+    if ( !binding ) return E_INVALIDARG;
+    *binding = NULL;
+    if ( FAILED( hr = xodus_request_with_shared_cancellation( 5, request, sizeof( request ) - 1,
+                                                               &response, &response_size, 250, nullptr, nullptr ) ) )
+        goto cleanup;
+    if ( !( doc = xmlReadMemory( response, response_size, NULL, NULL, XML_PARSE_NONET ) ) )
+    {
+        hr = E_UNEXPECTED;
+        goto cleanup;
+    }
+    root = xmlDocGetRootElement( doc );
+    if ( !root || strcmp( ( char * )root->name, "StoreLicenseTokenResponse" ) ||
+         !( code = xml_child_content( root, "Hresult" ) ) )
+    {
+        hr = E_UNEXPECTED;
+        goto cleanup;
+    }
+    value = strtoul( code, &end, 10 );
+    if ( !*code || *end )
+    {
+        hr = E_UNEXPECTED;
+        goto cleanup;
+    }
+    hr = ( HRESULT )( UINT32 )value;
+    if ( SUCCEEDED( hr ) )
+    {
+        *binding = xml_child_content( root, "SessionBinding" );
+        if ( !*binding || !**binding )
+        {
+            free( *binding );
+            *binding = NULL;
+            hr = E_UNEXPECTED;
+        }
+    }
+cleanup:
+    if ( doc ) xmlFreeDoc( doc );
+    if ( response )
+    {
+        SecureZeroMemory( response, response_size );
+        free( response );
+    }
+    free( code );
+    return hr;
 }
 
 HRESULT xodus_store_license_xml( const char *request, SIZE_T request_size, char **token )
@@ -1350,8 +1432,11 @@ cleanup:
     return hr;
 }
 
+static void bump_xuser_identity_generation();
+
 void XUser::ResetNetworkState() noexcept
 {
+    bump_xuser_identity_generation();
     authorizationCache.Clear();
     free( userToken );
     userToken = nullptr;
@@ -1439,6 +1524,7 @@ HRESULT XUser::SignInOffline( HRESULT failure ) noexcept
             return failure;
         }
         xuid = identity.xuid;
+        bump_xuser_identity_generation();
         age_group = static_cast<XUserAgeGroup>( identity.ageGroup );
         lstrcpynA( gamertag, identity.gamertag.c_str(), sizeof( gamertag ) );
         lstrcpynA( modernGamertag, identity.modernGamertag.c_str(), sizeof( modernGamertag ) );
@@ -1493,6 +1579,7 @@ struct XUserAddContext
             WakeAllConditionVariable( &user->initCv );
             if ( SUCCEEDED( result ) )
             {
+                bump_xuser_identity_generation();
                 account_metadata_publish( user->xuid, user->xbox_msa_id, user->store_msa_id );
                 set_signed_in_user( user );
             }
@@ -1878,6 +1965,41 @@ HRESULT WINAPI XUserImpl::XUserGetMaxUsers( UINT32 *maxUsers )
 
 static struct XUser *signed_in_user;
 static SRWLOCK signed_in_section = SRWLOCK_INIT;
+static SRWLOCK identity_generation_section = SRWLOCK_INIT;
+static UINT64 identity_generation = 1;
+
+static void bump_xuser_identity_generation()
+{
+    AcquireSRWLockExclusive( &identity_generation_section );
+    if ( !++identity_generation ) ++identity_generation;
+    ReleaseSRWLockExclusive( &identity_generation_section );
+}
+
+UINT64 xuser_identity_generation( void )
+{
+    UINT64 generation;
+    AcquireSRWLockShared( &identity_generation_section );
+    generation = identity_generation;
+    ReleaseSRWLockShared( &identity_generation_section );
+    return generation;
+}
+
+BOOL xuser_current_account_binding( UINT64 *xuid, char store[17], char xbox[17] )
+{
+    BOOL bound;
+    if ( !xuid || !store || !xbox ) return FALSE;
+    AcquireSRWLockShared( &signed_in_section );
+    bound = signed_in_user && signed_in_user->xuid && signed_in_user->store_msa_id[0] &&
+            signed_in_user->xbox_msa_id[0];
+    if ( bound )
+    {
+        *xuid = signed_in_user->xuid;
+        memcpy( store, signed_in_user->store_msa_id, 17 );
+        memcpy( xbox, signed_in_user->xbox_msa_id, 17 );
+    }
+    ReleaseSRWLockShared( &signed_in_section );
+    return bound;
+}
 
 static void set_signed_in_user( struct XUser *user )
 {
