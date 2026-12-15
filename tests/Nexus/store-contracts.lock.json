@@ -819,6 +819,7 @@
       "runtime-current-kind-interface",
       "runtime-current-kind-actual",
       "runtime-query-package-class-as-iid",
+      "runtime-query-package-legacy-gdk",
       "runtime-query-package-iunknown",
       "runtime-query-package-unrelated-iid-rejected",
       "runtime-query-package-legacy-null-output-rejected",

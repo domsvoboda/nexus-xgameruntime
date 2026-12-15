@@ -351,6 +351,12 @@ static void actual_runtime( const char *child, BOOL knownGame = TRUE )
     CHECK( "runtime-query-package-class-as-iid", query( CLSID_XPackageImpl, CLSID_XPackageImpl,
            reinterpret_cast<void **>( &legacy ) ) == S_OK && legacy == package );
     if ( legacy ) legacy->Release();
+    static const GUID legacy_gdk_iid =
+        { 0x9899272d, 0xa086, 0x4c47, { 0xb1, 0x36, 0x6e, 0xbe, 0x37, 0xd8, 0x9a, 0x94 } };
+    void *legacy_gdk = nullptr;
+    CHECK( "runtime-query-package-legacy-gdk", query( CLSID_XPackageImpl, legacy_gdk_iid, &legacy_gdk ) == S_OK &&
+                                                   legacy_gdk == package );
+    if ( legacy_gdk ) static_cast<IUnknown *>( legacy_gdk )->Release();
     IUnknown *unknown = nullptr;
     CHECK( "runtime-query-package-iunknown", query( CLSID_XPackageImpl, IID_IUnknown,
            reinterpret_cast<void **>( &unknown ) ) == S_OK && unknown );
