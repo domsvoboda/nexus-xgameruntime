@@ -816,6 +816,12 @@
       "fixture-directory"
     ],
     "addedChecks": [
+      "crowded-root-base",
+      "crowded-root-dirs",
+      "crowded-root-self",
+      "crowded-root-child-start",
+      "crowded-root-child-finished",
+      "crowded-root-child-pass",
       "runtime-current-kind-interface",
       "runtime-current-kind-actual",
       "runtime-query-package-class-as-iid",
@@ -1093,7 +1099,9 @@
       "deployed-dlc-source-directory",
       "deployed-dlc-complete-declared-source-wins-over-flat",
       "deployed-dlc-hide-destination",
-      "deployed-dlc-source-only-detects-and-keeps-legacy-chunk-status"
+      "deployed-dlc-source-only-detects-and-keeps-legacy-chunk-status",
+      "crowded-roots-enumerate",
+      "crowded-roots-found"
     ]
   }
 }

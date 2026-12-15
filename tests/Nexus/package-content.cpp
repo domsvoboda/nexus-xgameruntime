@@ -275,6 +275,62 @@ static void current_child( const WCHAR *executable, BOOL missing, BOOL knownGame
     CloseHandle( process.hThread );
 }
 
+static BOOLEAN WINAPI crowded_visit( void *, const XPackageDetails * )
+{
+    ++visits;
+    return TRUE;
+}
+
+static void crowded_roots_fixture()
+{
+    WCHAR base[MAX_PATH], parent[MAX_PATH], game[MAX_PATH], binaries[MAX_PATH], roots[MAX_PATH], executable[MAX_PATH];
+    WCHAR original[MAX_PATH], filler[MAX_PATH], config[MAX_PATH], saved[MAX_PATH];
+    STARTUPINFOW startup = { 0 };
+    PROCESS_INFORMATION process = { 0 };
+    WCHAR command[MAX_PATH + 64];
+    DWORD code = 99, wait;
+    int i;
+    swprintf( base, MAX_PATH, L"%lsnexus-crowded-%lu-%lu", folder, GetCurrentProcessId(), GetTickCount() );
+    CHECK( "crowded-root-base", CreateDirectoryW( base, NULL ) );
+    content_join( base, L"parent", parent );
+    content_join( base, L"roots", roots );
+    content_join( parent, L"game", game );
+    content_join( game, L"Binaries", binaries );
+    CHECK( "crowded-root-dirs", CreateDirectoryW( parent, NULL ) && CreateDirectoryW( roots, NULL ) &&
+                                     CreateDirectoryW( game, NULL ) && CreateDirectoryW( binaries, NULL ) );
+    for ( i = 0; i < 520; ++i )
+    {
+        swprintf( filler, ARRAY_SIZE( filler ), L"%ls\\filler-%03d", parent, i );
+        CreateDirectoryW( filler, NULL );
+    }
+    content_join( game, L"MicrosoftGame.config", config );
+    write_text( config, "<Game><Identity Name=\"Nexus.Base\" Publisher=\"CN=Probe\"/></Game>" );
+    memcpy( saved, folder, sizeof( folder ) );
+    wcsncpy( folder, roots, MAX_PATH - 1 );
+    folder[MAX_PATH - 1] = 0;
+    fixture( L"crowded-dlc", "Nexus.Dlc.One", "D00000000001", "Nexus.Base", "B00000000001", 21, FALSE );
+    memcpy( folder, saved, sizeof( folder ) );
+    content_join( binaries, L"crowded.exe", executable );
+    CHECK( "crowded-root-self",
+           GetModuleFileNameW( NULL, original, MAX_PATH ) && CopyFileW( original, executable, TRUE ) );
+    SetEnvironmentVariableW( L"XODUS_CONTENT_ROOTS", roots );
+    swprintf( command, ARRAY_SIZE( command ), L"\"%ls\" --content-roots-crowded", executable );
+    startup.cb = sizeof( startup );
+    CHECK( "crowded-root-child-start",
+           CreateProcessW( executable, command, NULL, NULL, FALSE, 0, NULL, NULL, &startup, &process ) );
+    if ( process.hProcess )
+    {
+        wait = WaitForSingleObject( process.hProcess, 15000 );
+        CHECK( "crowded-root-child-finished", wait == WAIT_OBJECT_0 );
+        if ( wait != WAIT_OBJECT_0 ) TerminateProcess( process.hProcess, 77 );
+        GetExitCodeProcess( process.hProcess, &code );
+        CHECK( "crowded-root-child-pass", code == 0 );
+        CloseHandle( process.hProcess );
+        CloseHandle( process.hThread );
+    }
+    SetEnvironmentVariableW( L"XODUS_CONTENT_ROOTS", folder );
+}
+
 static void current_fixtures( void )
 {
     WCHAR root[MAX_PATH], nested[MAX_PATH], executable[MAX_PATH], original[MAX_PATH], file[MAX_PATH];
@@ -1778,6 +1834,16 @@ static void test_deployed_dlc_containers()
 int main( int argc, char **argv )
 {
     WCHAR temporary[MAX_PATH];
+    if ( argc == 2 && !strcmp( argv[1], "--content-roots-crowded" ) )
+    {
+        configure( main_config );
+        visits = 0;
+        CHECK( "crowded-roots-enumerate",
+               enumerate_content_packages( XPackageEnumerationScope::ThisOnly, NULL, crowded_visit ) == S_OK );
+        CHECK( "crowded-roots-found", visits == 1 );
+        printf( "CROWDED ROOTS CHECKS %u FAILURES %u\n", checks, failures );
+        return failures ? 1 : 0;
+    }
     if ( argc >= 2 && ( !strcmp( argv[1], "--chunks-current" ) || !strcmp( argv[1], "--chunks-missing" ) ) )
     {
         actual_runtime( argv[1], argc < 3 || strcmp( argv[2], "--kind-unknown" ) );
@@ -1827,6 +1893,7 @@ int main( int argc, char **argv )
         return failures ? 1 : 0;
     }
     helpers();
+    crowded_roots_fixture();
     actual_runtime( NULL );
     current_fixtures();
     test_mount_projection();

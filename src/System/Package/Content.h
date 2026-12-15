@@ -759,7 +759,7 @@ static BOOL content_absolute( const WCHAR *path )
 
 static HRESULT content_discover( struct content_snapshot *snapshot )
 {
-    WCHAR path[MAX_PATH], file[MAX_PATH], *sep, *roots, *next;
+    WCHAR path[MAX_PATH], file[MAX_PATH], parent[MAX_PATH] = { 0 }, *sep, *roots, *next;
     DWORD length;
     UINT i;
     HRESULT hr = S_OK;
@@ -775,7 +775,11 @@ static HRESULT content_discover( struct content_snapshot *snapshot )
                 if ( SUCCEEDED( hr ) && ( sep = wcsrchr( path, '\\' ) ) && sep > path + 2 )
                 {
                     *sep = 0;
-                    hr = content_scan( snapshot, path );
+                    /* The parent is scanned only after the explicit roots and
+                     * is best-effort: a title launched from a mirror inside
+                     * a crowded temporary directory must not hide installed
+                     * content that the launcher supplied explicitly. */
+                    wcscpy( parent, path );
                 }
                 break;
             }
@@ -785,36 +789,47 @@ static HRESULT content_discover( struct content_snapshot *snapshot )
     }
     if ( FAILED( hr ) ) goto done;
     length = GetEnvironmentVariableW( L"XODUS_CONTENT_ROOTS", NULL, 0 );
-    if ( !length ) goto done;
-    if ( length > 32768 )
+    if ( length )
     {
-        hr = E_INVALIDARG;
-        goto done;
-    }
-    if ( !( roots = static_cast<std::remove_reference_t<decltype( roots )>>( malloc( length * sizeof( *roots ) ) ) ) )
-    {
-        hr = E_OUTOFMEMORY;
-        goto done;
-    }
-    roots[0] = 0;
-    if ( GetEnvironmentVariableW( L"XODUS_CONTENT_ROOTS", roots, length ) >= length )
-    {
-        free( roots );
-        hr = E_INVALIDARG;
-        goto done;
-    }
-    for ( sep = roots, i = 0; sep && *sep; sep = next )
-    {
-        next = wcschr( sep, ';' );
-        if ( next ) *next++ = 0;
-        if ( ++i > 64 || !content_absolute( sep ) )
+        if ( length > 32768 )
         {
             hr = E_INVALIDARG;
-            break;
+            goto done;
         }
-        if ( FAILED( hr = content_scan( snapshot, sep ) ) ) break;
+        if ( !( roots =
+                    static_cast<std::remove_reference_t<decltype( roots )>>( malloc( length * sizeof( *roots ) ) ) ) )
+        {
+            hr = E_OUTOFMEMORY;
+            goto done;
+        }
+        roots[0] = 0;
+        if ( GetEnvironmentVariableW( L"XODUS_CONTENT_ROOTS", roots, length ) >= length )
+        {
+            free( roots );
+            hr = E_INVALIDARG;
+            goto done;
+        }
+        for ( sep = roots, i = 0; sep && *sep; sep = next )
+        {
+            next = wcschr( sep, ';' );
+            if ( next ) *next++ = 0;
+            if ( ++i > 64 || !content_absolute( sep ) )
+            {
+                hr = E_INVALIDARG;
+                break;
+            }
+            if ( FAILED( hr = content_scan( snapshot, sep ) ) ) break;
+        }
+        free( roots );
+        if ( FAILED( hr ) ) goto done;
     }
-    free( roots );
+    if ( parent[0] )
+    {
+        /* Only the bounded-directory overflow is best-effort. Identity or
+         * metadata conflicts and allocation failures must stay failures. */
+        HRESULT parent_hr = content_scan( snapshot, parent );
+        if ( FAILED( parent_hr ) && parent_hr != HRESULT_FROM_WIN32( ERROR_MORE_DATA ) ) hr = parent_hr;
+    }
 done:
     nexus_dlc_diagnostic( NEXUS_DLC_STAGE_DISCOVER_ACCEPTED, hr, snapshot->content_count );
     if ( snapshot->load_failures )
