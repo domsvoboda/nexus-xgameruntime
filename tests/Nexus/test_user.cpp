@@ -2303,6 +2303,38 @@ TEST( NexusSignedRequestRetry, HttpServerErrorsRetainRetriesAndReleaseBodies )
     EXPECT_EQ( xuser_signed_request( user.get(), "GET", "https://gamesave.example.invalid/containers", nullptr, nullptr, nullptr, 0, &status, &output, &size ), S_OK );
     EXPECT_EQ(transport.rawCalls,2u);EXPECT_EQ(status,200u);ASSERT_NE(output,nullptr);free(output);
 }
+TEST( NexusSignedRequestRetry, LeaseMutationsNeverReplayAmbiguousResponses )
+{
+    Apartment apartment; SyntheticTransport transport; auto user = CreateUser( transport );
+    ASSERT_EQ( user->InitializeNetwork( XUserAddOptions::AddDefaultUserSilently ), S_OK );
+    transport.signedRetryFixture = true;
+    for ( const char *method : { "PUT", "DELETE" } )
+    {
+        constexpr auto url = "https://gamesave.example.invalid/lock";
+        DWORD status = 0;
+        BYTE *output = nullptr;
+        SIZE_T size = 0;
+        transport.rawCalls = 0;
+        transport.signedRetryStatus = 503;
+        transport.signedRetryRecoverAfter = 1;
+        EXPECT_EQ( xuser_signed_request_once( user.get(), method, url, nullptr, nullptr, nullptr, 0,
+                                              &status, &output, &size ), S_OK );
+        EXPECT_EQ( transport.rawCalls, 1u );
+        EXPECT_EQ( status, 503u );
+        free( output );
+
+        status = 0; output = nullptr; size = 0;
+        transport.rawCalls = 0;
+        transport.signedRetryResult = E_FAIL;
+        EXPECT_EQ( xuser_signed_request_once( user.get(), method, url, nullptr, nullptr, nullptr, 0,
+                                              &status, &output, &size ), E_FAIL );
+        EXPECT_EQ( transport.rawCalls, 1u );
+        EXPECT_EQ( output, nullptr );
+        EXPECT_EQ( size, 0u );
+        free( output );
+        transport.signedRetryResult = S_OK;
+    }
+}
 TEST( NexusSignedRequestRetry, XstsCallerPropagatesTerminalFailureWithoutRetrying )
 {
     Apartment apartment; SyntheticTransport transport; auto user=CreateUser(transport);

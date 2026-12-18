@@ -716,7 +716,7 @@ static HRESULT xuser_signed_request_cancellable( XUserHandle user, const char *m
                                                  const char *auth, const char *extraHeaders, const void *body,
                                                  DWORD bodySize, DWORD *status, BYTE **buffer, SIZE_T *bufferSize,
                                                  const std::atomic<bool> *cancel, SIZE_T limit = 0,
-                                                 SRWLOCK *signatureLock = nullptr );
+                                                 SRWLOCK *signatureLock = nullptr, bool retry = true );
 static char *hstring_to_utf8( HSTRING string );
 static WCHAR *utf8_to_wide( const char *string );
 
@@ -3475,7 +3475,8 @@ UINT64 xuser_get_xuid( XUserHandle user )
 static HRESULT xuser_signed_request_cancellable( XUserHandle user, const char *method, const char *url,
                                                  const char *auth, const char *extraHeaders, const void *body,
                                                  DWORD bodySize, DWORD *status, BYTE **buffer, SIZE_T *bufferSize,
-                                                 const std::atomic<bool> *cancel, SIZE_T limit, SRWLOCK *signatureLock )
+                                                 const std::atomic<bool> *cancel, SIZE_T limit, SRWLOCK *signatureLock,
+                                                 bool retry )
 {
     WCHAR *methodW = NULL, *urlW = NULL, *headersW = NULL;
     char signature[105] = { 0 }, *headers = NULL;
@@ -3540,7 +3541,7 @@ static HRESULT xuser_signed_request_cancellable( XUserHandle user, const char *m
             }
             hr = limit ? http_get_raw_bounded( urlW, headersW, limit, status, buffer, bufferSize )
                        : user->transport.HttpRaw( methodW, urlW, headersW, body, bodySize, status, buffer, bufferSize );
-            if ( SUCCEEDED( hr ) && *status < 500 ) break;
+            if ( !retry || ( SUCCEEDED( hr ) && *status < 500 ) ) break;
             if ( hr == E_ABORT || hr == E_INVALIDARG || hr == E_OUTOFMEMORY || hr == NEXUS_HTTP_BODY_LIMIT ) break;
             if ( SUCCEEDED( hr ) )
             {
@@ -3565,6 +3566,16 @@ HRESULT xuser_signed_request( XUserHandle user, const char *method, const char *
 {
     return xuser_signed_request_cancellable( user, method, url, auth, extraHeaders, body, bodySize, status, buffer,
                                              bufferSize, nullptr );
+}
+
+/* A lost response may follow a committed lock change. Don't let the shared
+ * retry loop turn it into a second acquisition or release. */
+HRESULT xuser_signed_request_once( XUserHandle user, const char *method, const char *url, const char *auth,
+                                    const char *extraHeaders, const void *body, DWORD bodySize, DWORD *status,
+                                    BYTE **buffer, SIZE_T *bufferSize )
+{
+    return xuser_signed_request_cancellable( user, method, url, auth, extraHeaders, body, bodySize, status, buffer,
+                                             bufferSize, nullptr, 0, nullptr, false );
 }
 
 HRESULT xuser_signed_get_bounded( XUserHandle user, const char *url, const char *auth, const char *extraHeaders,
