@@ -27,6 +27,7 @@
 #include "User/XUser.h"
 #include "GameSave/LockConflictDialog.h"
 #include "../Runtime/Configuration.h"
+#include "../Runtime/PendingUploads.h"
 #include "../HttpClient.h"
 #include <cstdarg>
 #include <type_traits>
@@ -101,6 +102,7 @@ struct container_state
 struct save_upload
 {
     struct save_upload *next;
+    bool pending_exit;
     struct container_state state;
     BYTE **data;
     SIZE_T *sizes;
@@ -129,6 +131,7 @@ struct XGameSaveProvider
     CRITICAL_SECTION cloud_cs;
     HANDLE upload_event;
     HANDLE upload_thread;
+    nexus::PendingUploads::Register pending_shutdown;
     HMODULE module_pin;
     BOOL upload_stopping;
     struct save_upload *uploads;
@@ -1742,6 +1745,7 @@ static void free_upload( struct save_upload *upload )
     free( upload->data );
     free( upload->sizes );
     free_state( &upload->state );
+    if ( upload->pending_exit ) nexus::pendingUploads.finish();
     free( upload );
 }
 
@@ -1807,6 +1811,9 @@ static void cancel_pending_upload( struct XGameSaveProvider *provider, const cha
 static void queue_upload( struct XGameSaveProvider *provider, const char *name )
 {
     struct save_upload *upload, **tail;
+    /* Acquire before retiring a superseded snapshot so the last reference
+     * cannot signal completion in the middle of a replacement. */
+    bool pending = nexus::pendingUploads.begin( provider->pending_shutdown );
     cancel_pending_upload( provider, name );
     /* A warm upload already observed an authoritative remote mismatch. The
      * local index stays dirty and durable, but this session performs no more
@@ -1814,13 +1821,16 @@ static void queue_upload( struct XGameSaveProvider *provider, const char *name )
     if ( provider->needs_reconcile )
     {
         WARN( "cloud upload deferred until cold reconciliation; dirty save retained.\n" );
+        if ( pending ) nexus::pendingUploads.finish();
         return;
     }
     if ( !( upload = snapshot_upload( provider, name ) ) )
     {
         WARN( "cannot snapshot cloud upload; durable dirty index retained for retry.\n" );
+        if ( pending ) nexus::pendingUploads.finish();
         return;
     }
+    upload->pending_exit = pending;
     for ( tail = &provider->uploads; *tail; tail = &( *tail )->next )
         ;
     *tail = upload;
@@ -2390,6 +2400,9 @@ static HRESULT start_cloud_provider( XGameSaveProvider *provider, BOOL fallback_
         return S_OK;
     }
 
+    /* Resolve outside queue locks. Older runtimes retain the dirty-index fallback. */
+    provider->pending_shutdown = reinterpret_cast<nexus::PendingUploads::Register>(
+        GetProcAddress( GetModuleHandleW( L"ntdll.dll" ), "__wine_set_pending_shutdown_event" ) );
     InitializeCriticalSection( &provider->cloud_cs );
     provider->upload_event = CreateEventW( NULL, FALSE, FALSE, NULL );
     if ( provider->upload_event )

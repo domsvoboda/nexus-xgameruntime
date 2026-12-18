@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LGPL-2.1-or-later
 #include "Shutdown.h"
+#include "PendingUploads.h"
 namespace nexus
 {
 namespace
@@ -17,6 +18,7 @@ HRESULT RegisterCloudShutdown( CloudShutdownCallback next, void *data ) noexcept
         result = HRESULT_FROM_WIN32( ERROR_ALREADY_EXISTS );
     else
     {
+        pendingUploads.reserveForBridge();
         callback = next;
         context = data;
     }
