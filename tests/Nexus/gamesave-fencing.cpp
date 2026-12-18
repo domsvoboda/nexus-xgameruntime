@@ -14,7 +14,7 @@ class FencingTransport final : public SaveTransport
 {
 public:
     bool CanResolveConflicts() const override { return fencing_dialog_enabled; }
-    SaveConflictChoice ResolveConflict( const WCHAR * ) override;
+    SaveConflictChoice ResolveConflict( const NexusCloudInfo & ) override;
     void CloseUser( XUserHandle u ) override { closedTransport.CloseUser( u ); }
     HRESULT Authorization( XUserHandle u, const char *a, char **out ) override { return closedTransport.Authorization( u, a, out ); }
     HRESULT DirectRequest( const WCHAR *m, const WCHAR *u, const WCHAR *h, const void *b, DWORD n, DWORD *s, BYTE **o, SIZE_T *z ) override
@@ -210,7 +210,7 @@ static DWORD WINAPI dialog_peer_operation( void * )
     if ( SUCCEEDED( dialog_peer_result ) ) dialog_peer_result = cloud_upload( dialog_peer, &state );
     free_state( &state ); return 0;
 }
-SaveConflictChoice FencingTransport::ResolveConflict( const WCHAR * )
+SaveConflictChoice FencingTransport::ResolveConflict( const NexusCloudInfo & )
 {
     dialog_worker = CreateThread( NULL, 0, dialog_peer_operation, NULL, 0, NULL );
     CHECK( "fence-dialog-does-not-hold-data-or-remote-gate", WaitForSingleObject( dialog_worker, 2000 ) == WAIT_OBJECT_0 && dialog_peer_result == S_OK );

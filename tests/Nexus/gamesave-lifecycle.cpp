@@ -574,6 +574,8 @@ static void configured_initializer_stays_local()
     CHECK( "lifecycle-nosync-denies-save-authorization", real.Authorization( NULL, NULL, NULL ) == E_ACCESSDENIED );
     CHECK( "lifecycle-nosync-denies-signed-save-request",
            real.SignedRequest( NULL, NULL, NULL, NULL, NULL, NULL, 0, NULL, NULL, NULL ) == E_ACCESSDENIED );
+    CHECK( "lifecycle-nosync-denies-lease-request",
+           real.LeaseRequest( NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL ) == E_ACCESSDENIED );
     CHECK( "lifecycle-nosync-denies-bounded-save-request",
            real.ReadAtomBounded( NULL, NULL, NULL, NULL, 0, NULL, NULL, NULL, NULL ) == E_ACCESSDENIED );
     CHECK( "lifecycle-nosync-denies-direct-save-request",
