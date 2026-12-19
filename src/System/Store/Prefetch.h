@@ -93,6 +93,7 @@ static BOOL xstore_prefetch_related( char covered[ENTITLED_MAX_PRODUCTS][13], UI
                                      const char *parent, const char *market, const char *language )
 {
     UINT64 skip = 0;
+    constexpr unsigned page_size = 25;
     UINT32 pages = 0;
     for ( ;; )
     {
@@ -106,16 +107,16 @@ static BOOL xstore_prefetch_related( char covered[ENTITLED_MAX_PRODUCTS][13], UI
         HRESULT hr = E_UNEXPECTED;
         if ( pages++ >= 64 || *covered_count >= ENTITLED_MAX_PRODUCTS ) return FALSE;
         if ( swprintf( path, ARRAY_SIZE( path ),
-                       L"/v7/products/lookup?value=%hs&market=%hs&languages=%hs&$top=25&$skip=%llu"
+                       L"/v7/products/lookup?value=%hs&market=%hs&languages=%hs&$top=%u&$skip=%llu"
                        L"&fieldsTemplate=StoreSDK&actionFilter=Purchase&alternateId=SellableBy",
-                       parent, market, language, ( unsigned long long )skip ) < 0 )
+                       parent, market, language, page_size, ( unsigned long long )skip ) < 0 )
             return FALSE;
         if ( FAILED( receipt_public_get( L"displaycatalog.mp.microsoft.com", path, 2 * 1024 * 1024, &bytes,
                                          &length ) ) )
             goto next;
         if ( FAILED( hr = receipt_json( bytes, length, &document ) ) ||
              FAILED( receipt_get_array( document, L"BigIds", &big_ids ) ) || !big_ids ||
-             FAILED( receipt_array_size( big_ids, &count ) ) || count > 25 ||
+             FAILED( receipt_array_size( big_ids, &count ) ) || count > page_size ||
              FAILED( xstore_prefetch_bool( document, L"HasMorePages", &has_more ) ) )
             goto next;
         for ( i = 0; i < count; i++ )
@@ -137,7 +138,8 @@ static BOOL xstore_prefetch_related( char covered[ENTITLED_MAX_PRODUCTS][13], UI
         document = NULL;
         free( bytes );
         if ( !has_more ) return TRUE;
-        skip += count;
+        /* BigIds is filtered; even an empty SKU window consumes a full page. */
+        skip += page_size;
         continue;
     next:
         if ( big_ids ) big_ids->Release();

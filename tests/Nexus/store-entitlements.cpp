@@ -3172,6 +3172,24 @@ static HRESULT associated_direct( const std::vector<std::string> &pages, const s
     return hr;
 }
 
+static void test_prefetch_windows( void )
+{
+    associated_reset();
+    associated_mode = true;
+    associated_lookup_pages = { associated_lookup( {}, true, 2 ),
+                                associated_lookup( { "B00000000002" }, true, 2 ),
+                                associated_lookup( { "B00000000002", "B00000000003" }, false, 2 ) };
+    char covered[ENTITLED_MAX_PRODUCTS][13] = { "B00000000001" };
+    UINT32 count = 1;
+    CHECK( "prefetch-filtered-windows", xstore_prefetch_related( covered, &count, covered[0], "US", "en-US" ) &&
+           count == 3 && !strcmp( covered[1], "B00000000002" ) && !strcmp( covered[2], "B00000000003" ) );
+    CHECK( "prefetch-window-offsets", associated_public_paths.size() == 3 &&
+           associated_public_paths[0].find( L"$top=25&$skip=0&" ) != std::wstring::npos &&
+           associated_public_paths[1].find( L"$top=25&$skip=25&" ) != std::wstring::npos &&
+           associated_public_paths[2].find( L"$top=25&$skip=50&" ) != std::wstring::npos );
+    associated_reset();
+}
+
 static void test_associated_cases( void )
 {
     struct entitled_snapshot *snapshot = NULL;
@@ -3675,6 +3693,7 @@ int main( int argc, char **argv )
     HRESULT hr = RoInitialize( RO_INIT_MULTITHREADED );
     CHECK( "winrt", SUCCEEDED( hr ) );
     if ( SUCCEEDED( hr ) ) test_store_time_consumers();
+    if ( SUCCEEDED( hr ) ) test_prefetch_windows();
     IXStoreImpl6 *store_api = NULL;
     XStoreContextHandle store = NULL;
     CHECK( "runtime-store-abi",
