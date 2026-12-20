@@ -1,12 +1,16 @@
 name: C++ component checks
 on:
   push:
-    branches: [main, develop, 'feature/**', 'fix/**']
+    branches: [main]
   pull_request:
     branches: [main, develop]
   workflow_dispatch:
 permissions:
   contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ startsWith(github.ref, 'refs/pull/') && github.ref || github.run_id }}
+  cancel-in-progress: ${{ startsWith(github.ref, 'refs/pull/') }}
+
 jobs:
   source:
     runs-on: ubuntu-24.04
