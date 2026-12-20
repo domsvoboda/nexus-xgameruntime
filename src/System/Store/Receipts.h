@@ -399,7 +399,7 @@ static HRESULT receipt_apply_collection( const struct store_collection_metadata 
 }
 
 static HRESULT receipt_inventory( IJsonObject *claim, const char **ids, UINT32 count, struct receipt_license *licenses,
-                                  UINT32 *license_count, UINT64 *expiry )
+                                  UINT32 *license_count, UINT64 *expiry, UINT32 *raw_count = nullptr )
 {
     IJsonArray *array = NULL;
     UINT32 length, i, j;
@@ -409,6 +409,7 @@ static HRESULT receipt_inventory( IJsonObject *claim, const char **ids, UINT32 c
          FAILED( receipt_get_array( claim, L"licensableProducts", &array ) ) ||
          FAILED( receipt_array_size( array, &length ) ) || length > 512 )
         goto done;
+    if ( raw_count ) *raw_count = length;
     for ( i = 0; i < length; i++ )
     {
         IJsonObject *row = NULL;
@@ -665,8 +666,17 @@ static HRESULT receipt_metadata_rows( struct receipt_license *licenses, UINT32 l
     return hr;
 }
 
+/* Only a live Store ID preview may request this additional evidence. Never
+ * project absence into an ownership snapshot or overwrite signed SKU dates. */
+struct receipt_preview
+{
+    HRESULT ( *check_addon )( const char *, const char *, const char *, const char * );
+    UINT64 negative_until;
+};
+
 static HRESULT entitled_fetch( const char *request, LONG *canceled, struct entitled_snapshot **out,
-                               BOOL include_collection_data = FALSE, const char *target_product = nullptr )
+                               BOOL include_collection_data = FALSE, const char *target_product = nullptr,
+                               receipt_preview *preview = nullptr )
 {
     xmlDocPtr doc = NULL, result = NULL;
     xmlNodePtr root, node, response_root;
@@ -674,12 +684,14 @@ static HRESULT entitled_fetch( const char *request, LONG *canceled, struct entit
     struct receipt_license licenses[ENTITLED_MAX_PRODUCTS];
     receipt_certificate_cache certificate_cache = {};
     UINT32 count = 0, license_count = 0, i, j, batch;
+    BOOL check_preview = FALSE;
     UINT64 kinds, expiry, inventory_expiry = UINT64_MAX, receipt_expiry = UINT64_MAX, proof_until = 0;
     char session_binding[257] = { 0 };
     ULONGLONG deadline = GetTickCount64() + 120000;
     char number[32];
     HRESULT hr = E_UNEXPECTED, com = CoInitializeEx( NULL, COINIT_MULTITHREADED );
     *out = NULL;
+    if ( preview ) preview->negative_until = 0;
     /* Targeted callers must retain the signed SKU end date; collection joins
      * belong to broad queries and may replace that projected field. */
     if ( target_product && ( include_collection_data || !entitled_id( target_product ) ) ) goto done;
@@ -699,6 +711,11 @@ static HRESULT entitled_fetch( const char *request, LONG *canceled, struct entit
     {
         for ( i = 0; i < count && strcmp( target_product, ids[i] ); ++i ) {}
         if ( i == count ) goto done;
+        if ( preview && preview->check_addon && count == 2 && i == 1 )
+        {
+            const char *parent = GetStoreProductId();
+            check_preview = parent && !strcmp( ids[0], parent );
+        }
     }
     market = entitled_text( root, "Market" );
     language = entitled_text( root, "Language" );
@@ -736,10 +753,10 @@ static HRESULT entitled_fetch( const char *request, LONG *canceled, struct entit
         for ( j = 0; j < 32; j++ )
             sprintf( nonce + j * 2, "%02x", random[j] );
         hr = xodus_store_license_body( ( const char ** )&ids[batch], std::min<UINT32>( 64, count - batch ), nonce,
-                                       &body, include_collection_data );
+                                       &body, include_collection_data || check_preview );
         if ( SUCCEEDED( hr ) )
         {
-            if ( include_collection_data )
+            if ( include_collection_data || check_preview )
                 hr = xodus_store_license_xml( body, strlen( body ), &jwt, canceled, deadline, &collection );
             else
                 hr = xodus_store_license_xml( body, strlen( body ), &jwt, canceled, deadline );
@@ -756,7 +773,17 @@ static HRESULT entitled_fetch( const char *request, LONG *canceled, struct entit
         if ( SUCCEEDED( hr ) )
         {
             receipt_expiry = std::min( receipt_expiry, token_expiry );
-            hr = receipt_inventory( claim, ( const char ** )ids, count, licenses, &license_count, &inventory_expiry );
+            UINT32 raw_count = 0;
+            hr = receipt_inventory( claim, ( const char ** )ids, count, licenses, &license_count, &inventory_expiry,
+                                    &raw_count );
+            /* Both exact two-product queries must return just the same active
+             * parent SKU. Count before filtering: expired, unknown, duplicate
+             * or unlisted target rows are not evidence of absence. */
+            if ( SUCCEEDED( hr ) && check_preview && raw_count == 1 && license_count == 1 &&
+                 !strcmp( licenses[0].id, ids[0] ) && collection.count == 1 && collection.session_binding[0] &&
+                 !strcmp( collection.items[0].product, ids[0] ) && !strcmp( collection.items[0].sku, licenses[0].sku ) &&
+                 collection.items[0].has_end && collection.items[0].end > time( NULL ) )
+                preview->negative_until = std::min( inventory_expiry, ( UINT64 )collection.items[0].end );
             if ( SUCCEEDED( hr ) && include_collection_data )
                 hr = receipt_apply_collection( &collection, ( const char ** )ids, count, licenses, license_count );
             if ( SUCCEEDED( hr ) )
@@ -775,6 +802,15 @@ static HRESULT entitled_fetch( const char *request, LONG *canceled, struct entit
         }
         if ( claim ) ( claim )->Release();
         if ( FAILED( hr ) ) goto done;
+    }
+    if ( check_preview && preview->negative_until )
+    {
+        if ( InterlockedCompareExchange( canceled, 0, 0 ) ) { hr = E_ABORT; goto done; }
+        if ( GetTickCount64() >= deadline ) { hr = HRESULT_FROM_WIN32( ERROR_TIMEOUT ); goto done; }
+        hr = preview->check_addon( ids[0], target_product, market, language );
+        if ( FAILED( hr ) ) goto done;
+        if ( GetTickCount64() >= deadline ) { hr = HRESULT_FROM_WIN32( ERROR_TIMEOUT ); goto done; }
+        if ( hr != S_OK ) preview->negative_until = 0;
     }
     if ( !( result = xmlNewDoc( BAD_CAST "1.0" ) ) )
     {

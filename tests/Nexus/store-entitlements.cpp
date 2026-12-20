@@ -91,7 +91,8 @@ static ULONGLONG FixturePublicTick()
 {
     return metadata_mode ? metadata_ticks : GetTickCount64();
 }
-struct store_collection_metadata;
+#include "../../src/System/Store/CollectionMetadata.h"
+static store_collection_metadata preview_collection{};
 HRESULT xodus_store_license_body( const char **ids, SIZE_T count, const char *nonce, char **out, BOOL )
 {
     if ( certificate_mode ) { certificate_nonce = nonce; certificate_nonces.emplace_back( nonce ); }
@@ -124,8 +125,9 @@ HRESULT xodus_store_license_xml(const char *request, SIZE_T size, char **out, LO
     return xodus_store_license_xml(request, size, out);
 }
 HRESULT xodus_store_license_xml(const char *request, SIZE_T size, char **out, LONG *canceled,
-                                ULONGLONG deadline, struct store_collection_metadata *)
+                                ULONGLONG deadline, struct store_collection_metadata *collection)
 {
+    if ( collection && preview_collection.count ) *collection = preview_collection;
     return xodus_store_license_xml(request, size, out, canceled, deadline);
 }
 static const char *GetStoreProductId()
@@ -1835,6 +1837,59 @@ static void test_can_acquire_signed( void )
            can_acquire_result( &block, &result, &can_acquire_store_identity ) == S_OK );
     CHECK( "can-acquire-signed-licensable", result.status == XStoreCanLicenseStatus::Licensable &&
                                                  !strcmp( result.licensableSku, "0010" ) );
+
+    const auto original = metadata_body;
+    std::string addon = R"({"Products":[{"ProductId":"B00000000002","ProductType":"Durable",
+        "LocalizedProperties":[{"ProductTitle":"Synthetic addon","Language":"en-US"}],
+        "MarketProperties":[{"Markets":["US"],"RelatedProducts":[{"RelationshipType":"SellableBy","RelatedProductId":"B00000000001"}]}],
+        "DisplaySkuAvailabilities":[{"Sku":{"SkuId":"0010","Properties":{"IsTrial":false,"Packages":[]}}}]}]})";
+    WCHAR region[16];
+    if ( GetLocaleInfoEx( LOCALE_NAME_USER_DEFAULT, LOCALE_SISO3166CTRYNAME, region, ARRAY_SIZE( region ) ) == 3 )
+        addon.replace( addon.find( "\"US\"" ) + 1, 2, std::string( region, region + 2 ) );
+    metadata_match_product = false;
+    auto query = [&]( const std::string &body, bool change_account = false ) {
+        metadata_body = body;
+        block = {};
+        block.queue = queue;
+        CHECK( "preview-addon-begin", can_acquire_begin( store, "B00000000002", &block, &can_acquire_store_identity ) == S_OK );
+        CHECK( "preview-addon-dispatch", threads->XTaskQueueDispatch( queue, XTaskQueuePort::Work, 0 ) );
+        can_acquire_dispatch( threads, queue, &block );
+        HRESULT status = threads->XAsyncGetStatus( &block, FALSE );
+        if ( change_account ) ++fixture_account_generation;
+        memset( &result, 0xff, sizeof( result ) );
+        HRESULT got = can_acquire_result( &block, &result, &can_acquire_store_identity );
+        if ( change_account ) --fixture_account_generation;
+        CHECK( "preview-addon-completion", status == ( change_account ? S_OK : got ) );
+        return got;
+    };
+    CHECK( "preview-addon-no-collection", query( addon ) == E_NOTIMPL );
+    preview_collection.count = 1;
+    strcpy( preview_collection.session_binding, fixture_session_binding );
+    auto &item = preview_collection.items[0];
+    strcpy( item.product, storeId );
+    strcpy( item.sku, "0010" );
+    item.has_end = TRUE;
+    item.end = time( NULL ) + 180;
+    CHECK( "preview-addon-negative", query( addon ) == S_OK &&
+           result.status == XStoreCanLicenseStatus::NotLicensableToUser && !result.licensableSku[0] );
+    CHECK( "preview-addon-stale", query( addon, true ) == E_ABORT );
+    CHECK( "preview-addon-foreign", query( std::string( addon ).replace( addon.find( storeId ), 12, "B00000000003" ) ) == E_NOTIMPL );
+    CHECK( "preview-addon-packaged", query( std::string( addon ).replace( addon.find( "[]" ), 2, "[{}]" ) ) == E_NOTIMPL );
+    CHECK( "preview-addon-trial", query( std::string( addon ).replace( addon.find( "false" ), 5, "true" ) ) == E_NOTIMPL );
+    CHECK( "preview-addon-malformed", FAILED( query( "{}" ) ) );
+    certificate_tamper = true;
+    CHECK( "preview-addon-reject-tampered", FAILED( query( addon ) ) );
+    certificate_tamper = false;
+    certificate_variant = 5;
+    CHECK( "preview-addon-unlisted-signed-sku", query( std::string( addon ).replace( addon.find( "0010" ), 4, "0099" ) ) == E_NOTIMPL );
+    certificate_variant = 0;
+    preview_collection.items[1] = item;
+    strcpy( preview_collection.items[1].product, "B00000000002" );
+    preview_collection.count = 2;
+    CHECK( "preview-addon-conflict", query( addon ) == E_NOTIMPL );
+    preview_collection = {};
+    metadata_match_product = true;
+    metadata_body = original;
 
     certificate_tamper = true;
     memset( &block, 0, sizeof( block ) );
