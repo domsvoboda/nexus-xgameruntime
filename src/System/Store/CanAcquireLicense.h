@@ -3,9 +3,12 @@
  * the current-title store-license token is not an authoritative negative proof
  * for arbitrary or foreign products, so absence fails instead of reporting
  * NotLicensableToUser. No license handle, lease or concurrency slot is taken. */
+#include "LicenseDiagnostics.h"
+
 struct can_acquire_async
 {
     LONG refs, canceled, started;
+    license_api api;
     XStoreContextHandle store;
     UINT64 store_serial, until;
     char store_id[13];
@@ -94,6 +97,7 @@ static DWORD WINAPI can_acquire_worker( void *arg )
     if ( snapshot ) entitled_snapshot_release( snapshot );
     if ( InterlockedCompareExchange( &context->canceled, 0, 0 ) ) hr = E_ABORT;
     xodus_store_license_note( "store-can-acquire-result", hr );
+    license_trace( context->api, context->store_id, hr == E_ABORT ? license_source::none : license_source::live, hr );
     ( context->threading )
         ->XAsyncComplete( context->async, hr, SUCCEEDED( hr ) ? sizeof( XStoreCanAcquireLicenseResult ) : 0 );
     can_acquire_release( context );
@@ -149,6 +153,7 @@ static HRESULT can_acquire_start( struct can_acquire_async *context, XAsyncBlock
 {
     HRESULT hr;
     context->refs = 1;
+    context->api = identity == &can_acquire_package_identity ? license_api::package_preview : license_api::preview;
     if ( FAILED( hr = QueryApiImpl( CLSID_XThreadingImpl, IID_IXThreadingImpl, ( void ** )&context->threading ) ) )
     {
         free( context );
