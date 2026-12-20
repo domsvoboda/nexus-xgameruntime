@@ -616,6 +616,8 @@
       "catalog-rejects-null-action",
       "catalog-package-foreign-identifier",
       "catalog-package-null-async",
+      "prefetch-filtered-windows",
+      "prefetch-window-offsets",
       "associated-empty-nonterminal",
       "associated-empty-nonterminal-paths",
       "associated-dedupe-pc-purchase",
