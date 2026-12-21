@@ -456,6 +456,8 @@ static BOOL content_layout_declarations( xmlNodePtr node, UINT depth, UINT *grou
     return TRUE;
 }
 
+#include "Registration.h"
+
 static BOOL content_layout_files( const WCHAR *root, xmlNodePtr node, UINT depth, UINT *groups,
                                   enum content_layout_coordinate coordinate )
 {
@@ -473,8 +475,14 @@ static BOOL content_layout_files( const WCHAR *root, xmlNodePtr node, UINT depth
         {
             if ( ++*groups > 256 || !content_text( node, "Include", include, sizeof( include ) ) ||
                  !content_relative( include, TRUE ) ||
-                 !content_include_parts( include, prefix, sizeof( prefix ), &suffix ) || !*suffix )
+                  !content_include_parts( include, prefix, sizeof( prefix ), &suffix ) || !*suffix )
                 return FALSE;
+            if ( content_registration_resource( node, include ) )
+            {
+                if ( FAILED( content_visit_registration( root, node, []( const WCHAR *, const WCHAR *, UINT64 ) { return S_OK; } ) ) ||
+                     !content_layout_files( root, node->children, depth + 1, groups, coordinate ) ) return FALSE;
+                continue;
+            }
             if ( coordinate == CONTENT_LAYOUT_SOURCE )
             {
                 if ( !xmlHasProp( node, ( xmlChar * )"SourcePath" ) ||
