@@ -308,6 +308,12 @@ target_link_libraries(nexus_gamesave-conflict-ui PRIVATE user32 gdi32)
 target_compile_features(nexus_gamesave-conflict-ui PRIVATE cxx_std_23)
 target_link_options(nexus_gamesave-conflict-ui PRIVATE -static -static-libgcc -static-libstdc++)
 set_target_properties(nexus_gamesave-conflict-ui PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+
+add_executable(nexus_gamesave-lock-ui Nexus/gamesave-lock-ui.cpp)
+target_link_libraries(nexus_gamesave-lock-ui PRIVATE user32 gdi32)
+target_compile_features(nexus_gamesave-lock-ui PRIVATE cxx_std_23)
+target_link_options(nexus_gamesave-lock-ui PRIVATE -static -static-libgcc -static-libstdc++)
+set_target_properties(nexus_gamesave-lock-ui PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
 endif()
 
 # This target compiles the actual queue with fixture-only API interposition.

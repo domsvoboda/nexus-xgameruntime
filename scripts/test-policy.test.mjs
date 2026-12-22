@@ -576,10 +576,11 @@ test('remote save fencing requires synthetic ABA, crash and concurrent local-wri
 
 test('persistent save sessions keep one worker per key and verify warm baselines',()=>{
     assert.match(read('tests/CMakeLists.txt'),/foreach\(probe sync transfer commit atomic index fencing lifecycle\)/);
-    assert.match(read('scripts/test-component.mjs'),/\['nexus_gamesave-lifecycle', 179\]/);
+    assert.match(read('scripts/test-component.mjs'),/\['nexus_gamesave-lifecycle', 192\]/);
     assert.match(read('src/System/XGameSave.cpp'),/save_version_guard version\( provider, name, &expected, exists \)/);
     const fixture=read('tests/Nexus/gamesave-lifecycle.cpp');
     for(const label of ['lifecycle-second-joins','lifecycle-reentrant-does-not-deadlock',
+        'exit-replace','exit-still-pending','exit-cancel-last','exit-respect-playfab','exit-blocked-in-flight','exit-finished',
         'lifecycle-close-does-not-join','lifecycle-worker-survives','lifecycle-explicit-drain',
         'lifecycle-drain-no-extra-http','lifecycle-baseline-changed-rejected',
         'lifecycle-baseline-changed-no-write','lifecycle-deferred-no-retry-storm',

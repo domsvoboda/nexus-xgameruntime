@@ -21,10 +21,13 @@
 
 #include <ctype.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include "XGameSave.h"
 #include "GameSave/Transport.h"
 #include "User/XUser.h"
+#include "GameSave/LockConflictDialog.h"
 #include "../Runtime/Configuration.h"
+#include "../Runtime/PendingUploads.h"
 #include "../HttpClient.h"
 #include <cstdarg>
 #include <type_traits>
@@ -99,6 +102,7 @@ struct container_state
 struct save_upload
 {
     struct save_upload *next;
+    bool pending_exit;
     struct container_state state;
     BYTE **data;
     SIZE_T *sizes;
@@ -117,6 +121,9 @@ struct XGameSaveProvider
     BOOL files;
     BOOL session_lock;
     BOOL session_uploaded;
+    /* Initial provider synchronization may ask the user to handle a lock held
+     * by a previous session. Background saves never interrupt play. */
+    BOOL lock_recovery;
     INT64 quota;
     UINT32 downloaded;
     UINT32 uploaded;
@@ -124,6 +131,7 @@ struct XGameSaveProvider
     CRITICAL_SECTION cloud_cs;
     HANDLE upload_event;
     HANDLE upload_thread;
+    nexus::PendingUploads::Register pending_shutdown;
     HMODULE module_pin;
     BOOL upload_stopping;
     struct save_upload *uploads;
@@ -143,7 +151,7 @@ struct XGameSaveProvider
     WCHAR canonical_root[4096];
 };
 
-static SaveConflictChoice show_save_conflict( const WCHAR *details );
+static SaveConflictChoice show_save_conflict( const NexusCloudInfo &details );
 
 /* A launch opting out stays local for the lifetime of the save implementation.
  * Both save providers agree even if the environment changes between opens. */
@@ -172,6 +180,12 @@ public:
         if ( save_sync_disabled() ) return E_ACCESSDENIED;
         return xuser_signed_request( user, method, url, authorization, headers, body, bodySize, status, output, size );
     }
+    HRESULT LeaseRequest( XUserHandle user, const char *method, const char *url, const char *authorization,
+                          const char *headers, DWORD *status, BYTE **output, SIZE_T *size ) override
+    {
+        if ( save_sync_disabled() ) return E_ACCESSDENIED;
+        return xuser_signed_request_once( user, method, url, authorization, headers, nullptr, 0, status, output, size );
+    }
     bool SupportsBoundedAtomRead() const override { return true; }
     HRESULT ReadAtomBounded( XUserHandle user, const char *url, const char *authorization, const char *headers,
                              SIZE_T limit, SRWLOCK *signatureLock, DWORD *status, BYTE **output, SIZE_T *size ) override
@@ -190,7 +204,11 @@ public:
         x_user_impl->XUserCloseHandle( user );
     }
     bool CanResolveConflicts() const override { return true; }
-    SaveConflictChoice ResolveConflict( const WCHAR *details ) override { return show_save_conflict( details ); }
+    SaveConflictChoice ResolveConflict( const NexusCloudInfo &details ) override { return show_save_conflict( details ); }
+    SaveLockChoice ResolveLockConflict( const WCHAR *friendly, const WCHAR *locked_at ) override
+    {
+        return show_save_lock_conflict( friendly, locked_at );
+    }
 };
 static SaveTransport &GetSaveTransport( XGameSaveProvider *provider )
 {
@@ -938,9 +956,11 @@ static HRESULT save_refresh_authorization( struct XGameSaveProvider *provider )
     return S_OK;
 }
 
+enum class SaveRequestMode { Ordinary, Lease };
 static HRESULT cloud_request( struct XGameSaveProvider *provider, const char *method, const char *path,
                               const char *extraHeaders, const void *body, DWORD bodySize, DWORD *status, BYTE **buffer,
-                              SIZE_T *bufferSize, SIZE_T limit = 0, SRWLOCK *signatureLock = nullptr )
+                              SIZE_T *bufferSize, SIZE_T limit = 0, SRWLOCK *signatureLock = nullptr,
+                              SaveRequestMode mode = SaveRequestMode::Ordinary )
 {
     char url[2048], headers[1024];
     HRESULT hr;
@@ -949,10 +969,13 @@ static HRESULT cloud_request( struct XGameSaveProvider *provider, const char *me
     snprintf( headers, sizeof( headers ), "x-xbl-contract-version: 107\r\nx-xbl-pfn: %s\r\n%s",
               GetSavePackageFamilyName(), extraHeaders ? extraHeaders : "" );
     auto &transport = GetSaveTransport( provider );
-    hr = limit ? transport.ReadAtomBounded( provider->user, url, provider->auth, headers, limit, signatureLock,
-                                            status, buffer, bufferSize )
-               : transport.SignedRequest( provider->user, method, url, provider->auth, headers, body, bodySize,
-                                          status, buffer, bufferSize );
+    if ( mode == SaveRequestMode::Lease )
+        hr = transport.LeaseRequest( provider->user, method, url, provider->auth, headers, status, buffer, bufferSize );
+    else
+        hr = limit ? transport.ReadAtomBounded( provider->user, url, provider->auth, headers, limit, signatureLock,
+                                                status, buffer, bufferSize )
+                   : transport.SignedRequest( provider->user, method, url, provider->auth, headers, body, bodySize,
+                                              status, buffer, bufferSize );
 
     if ( SUCCEEDED( hr ) && *status >= 400 ) WARN( "save request failed with status %lu\n", *status );
     return hr;
@@ -1038,6 +1061,91 @@ static BOOL device_hostname( char *out, SIZE_T size )
     return device_hostname_env( out, size ) || device_hostname_system( out, size );
 }
 
+struct cloud_lock_conflict
+{
+    WCHAR friendly[256];
+    WCHAR locked_at[128];
+    WCHAR device_id[64];
+    WCHAR owner_change_id[64];
+};
+
+static void cloud_lock_wide( const char *source, WCHAR *target, SIZE_T count )
+{
+    if ( !count ) return;
+    target[0] = 0;
+    if ( !source || !*source ) return;
+    if ( MultiByteToWideChar( CP_UTF8, 0, source, -1, target, ( int )count ) <= 0 ) target[0] = 0;
+    target[count - 1] = 0;
+}
+
+static BOOL cloud_lock_code_2019( const char *value )
+{
+    char *end = NULL;
+    long code;
+    if ( !value ) return FALSE;
+    if ( *value == '"' )
+    {
+        char *text = NULL;
+        BOOL ok = FALSE;
+        if ( json_string( value, &text ) )
+        {
+            ok = !strcmp( text, "2019" );
+            free( text );
+        }
+        return ok;
+    }
+    code = strtol( value, &end, 10 );
+    if ( end == value || code != 2019 ) return FALSE;
+    while ( *end == ' ' || *end == '\t' || *end == '\r' || *end == '\n' ) end++;
+    return *end == ',' || *end == '}';
+}
+
+static BOOL parse_cloud_lock_conflict( const char *body, SIZE_T size, struct cloud_lock_conflict *info )
+{
+    const char *value, *data;
+    char *friendly = NULL, *locked_at = NULL, *device = NULL, *owner_change = NULL;
+    BOOL valid;
+    if ( !body || !size || !info ) return FALSE;
+    memset( info, 0, sizeof( *info ) );
+    if ( !save_json_object_complete( body, size ) ) return FALSE;
+    value = json_find( body, "code" );
+    if ( !cloud_lock_code_2019( value ) ) return FALSE;
+    data = json_find( body, "data" );
+    if ( !data || *data != '{' ) return FALSE;
+    friendly = json_find_string( data, "FriendlyName" );
+    if ( !friendly ) friendly = json_find_string( data, "PreviousLockHolderFriendlyName" );
+    locked_at = json_find_string( data, "LockAcquireTime" );
+    device = json_find_string( data, "DeviceIdAsString" );
+    owner_change = json_find_string( data, "OwnerChangeId" );
+    valid = friendly && *friendly && locked_at && *locked_at;
+    if ( valid )
+    {
+        cloud_lock_wide( friendly, info->friendly, ARRAY_SIZE( info->friendly ) );
+        cloud_lock_wide( locked_at, info->locked_at, ARRAY_SIZE( info->locked_at ) );
+        valid = info->friendly[0] && info->locked_at[0];
+    }
+    if ( valid && device ) cloud_lock_wide( device, info->device_id, ARRAY_SIZE( info->device_id ) );
+    if ( valid && owner_change )
+        cloud_lock_wide( owner_change, info->owner_change_id, ARRAY_SIZE( info->owner_change_id ) );
+    free( friendly );
+    free( locked_at );
+    free( device );
+    free( owner_change );
+    return valid;
+}
+
+static BOOL cloud_lock_same_holder( const struct cloud_lock_conflict *first,
+                                    const struct cloud_lock_conflict *later )
+{
+    if ( !first->friendly[0] || !later->friendly[0] || !first->locked_at[0] || !later->locked_at[0] ) return FALSE;
+    if ( wcscmp( first->friendly, later->friendly ) || wcscmp( first->locked_at, later->locked_at ) ) return FALSE;
+    if ( first->device_id[0] || later->device_id[0] )
+        if ( wcscmp( first->device_id, later->device_id ) ) return FALSE;
+    if ( first->owner_change_id[0] || later->owner_change_id[0] )
+        if ( wcscmp( first->owner_change_id, later->owner_change_id ) ) return FALSE;
+    return TRUE;
+}
+
 static BOOL cloud_lock( struct XGameSaveProvider *provider )
 {
     save_remote_lock gate( provider );
@@ -1045,37 +1153,100 @@ static BOOL cloud_lock( struct XGameSaveProvider *provider )
     const char *quota;
     char name[DEVICE_HOSTNAME_MAX + 1], encoded[DEVICE_HOSTNAME_MAX * 3 + 1], path[1024];
     SIZE_T size;
-    BYTE *buffer;
+    BYTE *buffer = NULL;
     DWORD status;
     HRESULT hr;
+    int stage = 0; /* ordinary, fresh recheck, confirmed breakLock */
+    struct cloud_lock_conflict confirmed = {};
 
     if ( provider->session_lock && provider->locked ) return TRUE;
-    if ( FAILED( save_refresh_authorization( provider ) ) ) return FALSE;
     provider->locked = FALSE;
     /* The neutral label is chosen before encoding, so it is encoded like any
      * other value and the query never carries a literal space. */
     if ( !device_hostname( name, sizeof( name ) ) ) strcpy( name, device_hostname_fallback );
     if ( !device_hostname_encode( name, encoded, sizeof( encoded ) ) ) return FALSE;
-    snprintf( path, sizeof( path ), "/lock?friendlyName=%s", encoded );
-    hr = cloud_request( provider, "PUT", path, "x-xbl-lock-ver: 1\r\nContent-Type: application/json\r\n", NULL, 0,
-                        &status, &buffer, &size );
-    if ( FAILED( hr ) ) return FALSE;
-    if ( status == 200 || status == 201 )
+    for ( ;; )
     {
-        if ( ( quota = json_find( ( char * )buffer, "quotaBytes" ) ) )
+        /* The user may leave the recovery dialog open for a while. Refresh
+         * the cached authorization before each attempt, including the retry. */
+        if ( FAILED( save_refresh_authorization( provider ) ) ) return FALSE;
+        if ( stage == 2 )
+            snprintf( path, sizeof( path ), "/lock?breakLock=true&friendlyName=%s", encoded );
+        else
+            snprintf( path, sizeof( path ), "/lock?friendlyName=%s", encoded );
+        hr = cloud_request( provider, "PUT", path, "x-xbl-lock-ver: 1\r\nContent-Type: application/json\r\n", NULL, 0,
+                            &status, &buffer, &size, 0, nullptr, SaveRequestMode::Lease );
+        if ( FAILED( hr ) )
         {
-            /* The quota reader holds provider->cs. Keep the writer consistent
-             * with it instead of racing a long-lived background lock. */
-            EnterCriticalSection( &provider->cs );
-            provider->quota = _strtoi64( quota, NULL, 10 );
-            LeaveCriticalSection( &provider->cs );
+            free( buffer );
+            return FALSE;
         }
-        provider->locked = TRUE;
-    }
-    else
+        if ( status == 200 || status == 201 )
+        {
+            if ( ( quota = json_find( ( char * )buffer, "quotaBytes" ) ) )
+            {
+                /* The quota reader holds provider->cs. Keep the writer consistent
+                 * with it instead of racing a long-lived background lock. */
+                EnterCriticalSection( &provider->cs );
+                provider->quota = _strtoi64( quota, NULL, 10 );
+                LeaveCriticalSection( &provider->cs );
+            }
+            provider->locked = TRUE;
+            free( buffer );
+            return TRUE;
+        }
+        if ( stage != 2 && status == 409 && provider->lock_recovery )
+        {
+            struct cloud_lock_conflict conflict = {};
+            if ( parse_cloud_lock_conflict( ( const char * )buffer, size, &conflict ) )
+            {
+                if ( stage == 0 )
+                {
+                    SaveLockChoice choice;
+                    free( buffer );
+                    buffer = NULL;
+                    /* Do not hold the cache gate while waiting for a human.
+                     * Outer callers may still own their own recursive holds;
+                     * this release keeps this layer from extending them. */
+                    gate.release();
+                    choice = GetSaveTransport( provider ).ResolveLockConflict( conflict.friendly,
+                                                                              conflict.locked_at );
+                    if ( choice == SaveLockChoice::Break )
+                    {
+                        if ( FAILED( gate.acquire() ) )
+                        {
+                            WARN( "cloud lock cache gate was not reacquired after the recovery prompt.\n" );
+                            return FALSE;
+                        }
+                        SaveStatus( "nexus-saves: cloud lock conflict; user chose to break the previous lease\n" );
+                        confirmed = conflict;
+                        stage = 1;
+                        continue;
+                    }
+                    WARN( "cloud lock conflict was not broken by the user; local saves only for this session.\n" );
+                    return FALSE;
+                }
+                if ( cloud_lock_same_holder( &confirmed, &conflict ) )
+                {
+                    /* The service has no conditional break keyed to the holder
+                     * identity. This fresh 409 rejects every holder change
+                     * visible before the break request; a change between this
+                     * check and breakLock remains a server-side race. */
+                    SaveStatus( "nexus-saves: cloud lock holder revalidated; breaking the previous lease\n" );
+                    free( buffer );
+                    buffer = NULL;
+                    stage = 2;
+                    continue;
+                }
+                WARN( "cloud lock holder changed while the user was deciding; refusing to break the new lease.\n" );
+                free( buffer );
+                return FALSE;
+            }
+        }
         WARN( "could not acquire the cloud save lock (status %lu), another device may be using it.\n", status );
-    free( buffer );
-    return provider->locked;
+        free( buffer );
+        return FALSE;
+    }
 }
 
 static HRESULT cloud_unlock( struct XGameSaveProvider *provider, BOOL uploaded )
@@ -1094,7 +1265,7 @@ static HRESULT cloud_unlock( struct XGameSaveProvider *provider, BOOL uploaded )
     if ( FAILED( hr = save_refresh_authorization( provider ) ) ) return hr;
     hr = cloud_request( provider, "DELETE",
                         provider->session_uploaded ? "/lock?newSavesUploaded=true" : "/lock?newSavesUploaded=false",
-                        NULL, NULL, 0, &status, &buffer, &size );
+                        NULL, NULL, 0, &status, &buffer, &size, 0, nullptr, SaveRequestMode::Lease );
     free( buffer );
     if ( SUCCEEDED( hr ) && ( status < 200 || status >= 300 ) ) hr = E_FAIL;
     if ( FAILED( hr ) )
@@ -1574,6 +1745,7 @@ static void free_upload( struct save_upload *upload )
     free( upload->data );
     free( upload->sizes );
     free_state( &upload->state );
+    if ( upload->pending_exit ) nexus::pendingUploads.finish();
     free( upload );
 }
 
@@ -1639,6 +1811,9 @@ static void cancel_pending_upload( struct XGameSaveProvider *provider, const cha
 static void queue_upload( struct XGameSaveProvider *provider, const char *name )
 {
     struct save_upload *upload, **tail;
+    /* Acquire before retiring a superseded snapshot so the last reference
+     * cannot signal completion in the middle of a replacement. */
+    bool pending = nexus::pendingUploads.begin( provider->pending_shutdown );
     cancel_pending_upload( provider, name );
     /* A warm upload already observed an authoritative remote mismatch. The
      * local index stays dirty and durable, but this session performs no more
@@ -1646,13 +1821,16 @@ static void queue_upload( struct XGameSaveProvider *provider, const char *name )
     if ( provider->needs_reconcile )
     {
         WARN( "cloud upload deferred until cold reconciliation; dirty save retained.\n" );
+        if ( pending ) nexus::pendingUploads.finish();
         return;
     }
     if ( !( upload = snapshot_upload( provider, name ) ) )
     {
         WARN( "cannot snapshot cloud upload; durable dirty index retained for retry.\n" );
+        if ( pending ) nexus::pendingUploads.finish();
         return;
     }
+    upload->pending_exit = pending;
     for ( tail = &provider->uploads; *tail; tail = &( *tail )->next )
         ;
     *tail = upload;
@@ -2211,7 +2389,9 @@ static HRESULT start_cloud_provider( XGameSaveProvider *provider, BOOL fallback_
 {
     HRESULT hr;
     if ( !provider->cloud ) return S_OK;
+    provider->lock_recovery = TRUE;
     hr = cloud_sync( provider );
+    provider->lock_recovery = FALSE;
     if ( FAILED( hr ) )
     {
         ERR( "cloud sync failed, hr %#lx; local saves only for this session.\n", hr );
@@ -2220,6 +2400,9 @@ static HRESULT start_cloud_provider( XGameSaveProvider *provider, BOOL fallback_
         return S_OK;
     }
 
+    /* Resolve outside queue locks. Older runtimes retain the dirty-index fallback. */
+    provider->pending_shutdown = reinterpret_cast<nexus::PendingUploads::Register>(
+        GetProcAddress( GetModuleHandleW( L"ntdll.dll" ), "__wine_set_pending_shutdown_event" ) );
     InitializeCriticalSection( &provider->cloud_cs );
     provider->upload_event = CreateEventW( NULL, FALSE, FALSE, NULL );
     if ( provider->upload_event )

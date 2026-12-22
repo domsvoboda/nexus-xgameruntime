@@ -32,9 +32,9 @@
     "conflictChecks": [
       "conflict-blob-path",
       "conflict-exact-progress",
-      "conflict-explicit-choice-text",
+      "conflict-explicit-choice-data",
       "conflict-backup-location-shown",
-      "conflict-backup-location-ended",
+      "conflict-backup-location-valid",
       "conflict-backup-location-utf8",
       "conflict-local-backup-index",
       "conflict-cloud-backup-index",
@@ -65,7 +65,7 @@
       "conflict-recovery-never-uploaded-as-container",
       "conflict-fresh-list-prevents-stale-deletion"
     ],
-    "conflictNativeChecks": 4073
+    "conflictNativeChecks": 4245
   },
   "transfer": {
     "originalSha256": "0fa0e4855454edd732601d1eceb4b8011b522bf7fa6f0dc0f7dab5a8bed389a5",

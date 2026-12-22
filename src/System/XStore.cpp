@@ -38,9 +38,15 @@ static const char *GetStoreProductId();
 #include "Store/StoreContext.h"
 #include "Store/StoreContextLicense.h"
 
+void xstore_prefetch_start( void )
+{
+    xstore_prefetch_begin();
+}
+
 HRESULT WINAPI XStoreImpl::XStoreCreateContext( const XUserHandle user, XStoreContextHandle *storeContextHandle )
 {
     HRESULT hr = entitled_store_create( user, storeContextHandle );
+    if ( SUCCEEDED( hr ) ) xstore_prefetch_start();
     NEXUS_STORE_META( 20, hr, ( user ? 1 : 0 ) | ( storeContextHandle ? 2 : 0 ), NULL );
     return hr;
 }

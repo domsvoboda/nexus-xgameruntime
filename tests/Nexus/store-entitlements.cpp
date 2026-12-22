@@ -38,6 +38,30 @@ UINT64 xuser_get_xuid( XUserHandle user )
 {
     return 1;
 }
+static UINT64 fixture_account_generation = 1;
+static const char fixture_store_account[] = "S000000000000001";
+static const char fixture_xbox_account[] = "X000000000000001";
+static const char fixture_session_binding[] = "license:fixture:";
+BOOL xuser_current_account_binding( UINT64 *xuid, char store[17], char xbox[17] )
+{
+    if ( !xuid || !store || !xbox ) return FALSE;
+    *xuid = 1;
+    memcpy( store, fixture_store_account, 17 );
+    memcpy( xbox, fixture_xbox_account, 17 );
+    return TRUE;
+}
+UINT64 xuser_identity_generation( void )
+{
+    return fixture_account_generation;
+}
+HRESULT xodus_store_license_session_binding( char **binding )
+{
+    if ( !binding ) return E_INVALIDARG;
+    *binding = ( char * )malloc( sizeof( fixture_session_binding ) );
+    if ( !*binding ) return E_OUTOFMEMORY;
+    memcpy( *binding, fixture_session_binding, sizeof( fixture_session_binding ) );
+    return S_OK;
+}
 static bool certificate_mode, certificate_stage_only, certificate_tamper;
 static HCRYPTPROV certificate_provider;
 static char certificate_id[41];
@@ -67,7 +91,8 @@ static ULONGLONG FixturePublicTick()
 {
     return metadata_mode ? metadata_ticks : GetTickCount64();
 }
-struct store_collection_metadata;
+#include "../../src/System/Store/CollectionMetadata.h"
+static store_collection_metadata preview_collection{};
 HRESULT xodus_store_license_body( const char **ids, SIZE_T count, const char *nonce, char **out, BOOL )
 {
     if ( certificate_mode ) { certificate_nonce = nonce; certificate_nonces.emplace_back( nonce ); }
@@ -100,8 +125,9 @@ HRESULT xodus_store_license_xml(const char *request, SIZE_T size, char **out, LO
     return xodus_store_license_xml(request, size, out);
 }
 HRESULT xodus_store_license_xml(const char *request, SIZE_T size, char **out, LONG *canceled,
-                                ULONGLONG deadline, struct store_collection_metadata *)
+                                ULONGLONG deadline, struct store_collection_metadata *collection)
 {
+    if ( collection && preview_collection.count ) *collection = preview_collection;
     return xodus_store_license_xml(request, size, out, canceled, deadline);
 }
 static const char *GetStoreProductId()
@@ -1812,6 +1838,59 @@ static void test_can_acquire_signed( void )
     CHECK( "can-acquire-signed-licensable", result.status == XStoreCanLicenseStatus::Licensable &&
                                                  !strcmp( result.licensableSku, "0010" ) );
 
+    const auto original = metadata_body;
+    std::string addon = R"({"Products":[{"ProductId":"B00000000002","ProductType":"Durable",
+        "LocalizedProperties":[{"ProductTitle":"Synthetic addon","Language":"en-US"}],
+        "MarketProperties":[{"Markets":["US"],"RelatedProducts":[{"RelationshipType":"SellableBy","RelatedProductId":"B00000000001"}]}],
+        "DisplaySkuAvailabilities":[{"Sku":{"SkuId":"0010","Properties":{"IsTrial":false,"Packages":[]}}}]}]})";
+    WCHAR region[16];
+    if ( GetLocaleInfoEx( LOCALE_NAME_USER_DEFAULT, LOCALE_SISO3166CTRYNAME, region, ARRAY_SIZE( region ) ) == 3 )
+        addon.replace( addon.find( "\"US\"" ) + 1, 2, std::string( region, region + 2 ) );
+    metadata_match_product = false;
+    auto query = [&]( const std::string &body, bool change_account = false ) {
+        metadata_body = body;
+        block = {};
+        block.queue = queue;
+        CHECK( "preview-addon-begin", can_acquire_begin( store, "B00000000002", &block, &can_acquire_store_identity ) == S_OK );
+        CHECK( "preview-addon-dispatch", threads->XTaskQueueDispatch( queue, XTaskQueuePort::Work, 0 ) );
+        can_acquire_dispatch( threads, queue, &block );
+        HRESULT status = threads->XAsyncGetStatus( &block, FALSE );
+        if ( change_account ) ++fixture_account_generation;
+        memset( &result, 0xff, sizeof( result ) );
+        HRESULT got = can_acquire_result( &block, &result, &can_acquire_store_identity );
+        if ( change_account ) --fixture_account_generation;
+        CHECK( "preview-addon-completion", status == ( change_account ? S_OK : got ) );
+        return got;
+    };
+    CHECK( "preview-addon-no-collection", query( addon ) == E_NOTIMPL );
+    preview_collection.count = 1;
+    strcpy( preview_collection.session_binding, fixture_session_binding );
+    auto &item = preview_collection.items[0];
+    strcpy( item.product, storeId );
+    strcpy( item.sku, "0010" );
+    item.has_end = TRUE;
+    item.end = time( NULL ) + 180;
+    CHECK( "preview-addon-negative", query( addon ) == S_OK &&
+           result.status == XStoreCanLicenseStatus::NotLicensableToUser && !result.licensableSku[0] );
+    CHECK( "preview-addon-stale", query( addon, true ) == E_ABORT );
+    CHECK( "preview-addon-foreign", query( std::string( addon ).replace( addon.find( storeId ), 12, "B00000000003" ) ) == E_NOTIMPL );
+    CHECK( "preview-addon-packaged", query( std::string( addon ).replace( addon.find( "[]" ), 2, "[{}]" ) ) == E_NOTIMPL );
+    CHECK( "preview-addon-trial", query( std::string( addon ).replace( addon.find( "false" ), 5, "true" ) ) == E_NOTIMPL );
+    CHECK( "preview-addon-malformed", FAILED( query( "{}" ) ) );
+    certificate_tamper = true;
+    CHECK( "preview-addon-reject-tampered", FAILED( query( addon ) ) );
+    certificate_tamper = false;
+    certificate_variant = 5;
+    CHECK( "preview-addon-unlisted-signed-sku", query( std::string( addon ).replace( addon.find( "0010" ), 4, "0099" ) ) == E_NOTIMPL );
+    certificate_variant = 0;
+    preview_collection.items[1] = item;
+    strcpy( preview_collection.items[1].product, "B00000000002" );
+    preview_collection.count = 2;
+    CHECK( "preview-addon-conflict", query( addon ) == E_NOTIMPL );
+    preview_collection = {};
+    metadata_match_product = true;
+    metadata_body = original;
+
     certificate_tamper = true;
     memset( &block, 0, sizeof( block ) );
     block.queue = queue;
@@ -3148,6 +3227,24 @@ static HRESULT associated_direct( const std::vector<std::string> &pages, const s
     return hr;
 }
 
+static void test_prefetch_windows( void )
+{
+    associated_reset();
+    associated_mode = true;
+    associated_lookup_pages = { associated_lookup( {}, true, 2 ),
+                                associated_lookup( { "B00000000002" }, true, 2 ),
+                                associated_lookup( { "B00000000002", "B00000000003" }, false, 2 ) };
+    char covered[ENTITLED_MAX_PRODUCTS][13] = { "B00000000001" };
+    UINT32 count = 1;
+    CHECK( "prefetch-filtered-windows", xstore_prefetch_related( covered, &count, covered[0], "US", "en-US" ) &&
+           count == 3 && !strcmp( covered[1], "B00000000002" ) && !strcmp( covered[2], "B00000000003" ) );
+    CHECK( "prefetch-window-offsets", associated_public_paths.size() == 3 &&
+           associated_public_paths[0].find( L"$top=25&$skip=0&" ) != std::wstring::npos &&
+           associated_public_paths[1].find( L"$top=25&$skip=25&" ) != std::wstring::npos &&
+           associated_public_paths[2].find( L"$top=25&$skip=50&" ) != std::wstring::npos );
+    associated_reset();
+}
+
 static void test_associated_cases( void )
 {
     struct entitled_snapshot *snapshot = NULL;
@@ -3492,6 +3589,61 @@ static void test_collection_metadata()
     }
 }
 
+static void test_prefetch_helpers()
+{
+    struct entitled_snapshot snapshot = {};
+    XStoreProduct product = {};
+    const char *one[] = { "B00000000001" };
+    const char *two[] = { "B00000000001", "B00000000002" };
+    struct entitled_snapshot *got;
+    snapshot.refs = 1;
+    snapshot.products = &product;
+    snapshot.valid_until = time( NULL ) + 60;
+    snapshot.proof_until = time( NULL ) + 60;
+    xstore_prefetch_state.started = 1;
+    xstore_prefetch_state.finished = 1;
+    xstore_prefetch_state.snapshot = &snapshot;
+    xstore_prefetch_state.covered_count = 1;
+    memcpy( xstore_prefetch_state.covered[0], "B00000000001", 13 );
+    xstore_prefetch_state.discovery_complete = FALSE;
+    xstore_prefetch_state.bound_xuid = 1;
+    xstore_prefetch_state.bound_generation = fixture_account_generation;
+    memcpy( xstore_prefetch_state.bound_store, fixture_store_account, 17 );
+    memcpy( xstore_prefetch_state.bound_xbox, fixture_xbox_account, 17 );
+    strcpy( xstore_prefetch_state.bound_session, fixture_session_binding );
+    got = xstore_prefetch_acquire();
+    CHECK( "prefetch-acquire-reference",
+           got == &snapshot && InterlockedCompareExchange( &snapshot.refs, 0, 0 ) == 2 );
+    if ( got ) entitled_snapshot_release( got );
+    got = xstore_prefetch_query_snapshot( one, 1 );
+    CHECK( "prefetch-query-covered", got == &snapshot );
+    if ( got ) entitled_snapshot_release( got );
+    got = xstore_prefetch_query_snapshot( two, 2 );
+    CHECK( "prefetch-query-uncovered-fallback", got == NULL );
+    xstore_prefetch_state.discovery_complete = TRUE;
+    got = xstore_prefetch_query_snapshot( two, 2 );
+    CHECK( "prefetch-query-uncovered-still-live", got == NULL );
+    snapshot.valid_until = time( NULL ) - 1;
+    got = xstore_prefetch_acquire();
+    CHECK( "prefetch-expired-window", got == NULL );
+    snapshot.valid_until = time( NULL ) + 60;
+    fixture_account_generation++;
+    got = xstore_prefetch_query_snapshot( one, 1 );
+    CHECK( "prefetch-session-binding-mismatch", got == NULL );
+    fixture_account_generation--;
+    xstore_prefetch_state.bound_session[0] = 'X';
+    got = xstore_prefetch_query_snapshot( one, 1 );
+    CHECK( "prefetch-backend-session-mismatch", got == NULL );
+    strcpy( xstore_prefetch_state.bound_session, fixture_session_binding );
+    xstore_prefetch_state.started = 0;
+    xstore_prefetch_state.finished = 0;
+    xstore_prefetch_state.snapshot = NULL;
+    xstore_prefetch_state.covered_count = 0;
+    xstore_prefetch_state.discovery_complete = FALSE;
+    xstore_prefetch_state.bound_xuid = 0;
+    xstore_prefetch_state.bound_generation = 0;
+}
+
 static void test_base_package_license();
 int main( int argc, char **argv )
 {
@@ -3571,6 +3723,7 @@ int main( int argc, char **argv )
         return failures ? 1 : 0;
     }
     test_store_time_abi();
+    test_prefetch_helpers();
     if ( argc == 2 && !strcmp( argv[1], "--store-time-abi" ) )
     {
         const auto status = RoInitialize( RO_INIT_MULTITHREADED );
@@ -3595,6 +3748,7 @@ int main( int argc, char **argv )
     HRESULT hr = RoInitialize( RO_INIT_MULTITHREADED );
     CHECK( "winrt", SUCCEEDED( hr ) );
     if ( SUCCEEDED( hr ) ) test_store_time_consumers();
+    if ( SUCCEEDED( hr ) ) test_prefetch_windows();
     IXStoreImpl6 *store_api = NULL;
     XStoreContextHandle store = NULL;
     CHECK( "runtime-store-abi",

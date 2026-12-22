@@ -137,8 +137,10 @@ static HRESULT resolve_cloud_conflict( XGameSaveProvider *provider, container_st
         return E_GS_CONTAINER_NOT_IN_SYNC;
     XGameSaveProvider local = { 0 }, cloud = { 0 }, current = { 0 };
     container_state remote_state = { 0 };
-    WCHAR guid_w[40], root_w[4096], text[8192], label_w[256] = { 0 }, time_w[64], remote_w[64], path_w[4096];
-    char guid_text[64], root[2048], local_time[48];
+    WCHAR guid_w[40], root_w[4096], label_w[256] = {}, remote_w[128] = {}, safe_label[256] = {};
+    char guid_text[64], root[2048];
+    NexusCloudInfo info = {};
+    FILETIME remote_file = {};
     GUID guid;
     HRESULT hr = CoCreateGuid( &guid );
     BOOL original_session = provider->session_lock;
@@ -191,22 +193,20 @@ static HRESULT resolve_cloud_conflict( XGameSaveProvider *provider, container_st
     /* Never retain a lease while waiting indefinitely for user input. */
     provider->session_lock = FALSE;
     if ( FAILED( hr = cloud_unlock( provider, FALSE ) ) ) goto done;
-    format_iso_time( state->time, local_time, sizeof( local_time ) );
-    MultiByteToWideChar( CP_UTF8, 0, local_time, -1, time_w, ARRAY_SIZE( time_w ) );
-    MultiByteToWideChar( CP_UTF8, 0, remote_time, -1, remote_w, ARRAY_SIZE( remote_w ) );
-    MultiByteToWideChar( CP_UTF8, 0, root, -1, path_w, ARRAY_SIZE( path_w ) );
-    label_w[0] = 0;
     label = state->display ? state->display : state->name;
-    MultiByteToWideChar( CP_UTF8, 0, label, ( int )std::min( strlen( label ), ( size_t )200 ), label_w, ARRAY_SIZE( label_w ) - 1 );
-    label_w[200] = 0;
-    swprintf( text, ARRAY_SIZE( text ),
-              L"Local and cloud progress differ. Choose the version to use. Cancel leaves synchronization unresolved.\n\n"
-              L"Save: %ls\nLOCAL: %ls (%llu bytes)\nCLOUD: %ls (%llu bytes)\n\n"
-              L"Both versions are backed up in:\n%ls\n\nIf either version changes while this dialog is open, your choice will not be applied.",
-              label_w, time_w, ( unsigned long long )state_total_size( state ), remote_w,
-              ( unsigned long long )state_total_size( &remote_state ), path_w );
+    if ( !MultiByteToWideChar( CP_UTF8, MB_ERR_INVALID_CHARS, label, -1, label_w, ARRAY_SIZE( label_w ) ) )
+        wcscpy( label_w, L"Game save" );
+    save_lock_label( label_w[0] ? label_w : L"Game save", safe_label, ARRAY_SIZE( safe_label ) );
+    info.mode = NC_CONFLICT;
+    info.name = safe_label;
+    info.backup = root_w;
+    info.time[0] = state->time;
+    if ( MultiByteToWideChar( CP_UTF8, MB_ERR_INVALID_CHARS, remote_time, -1, remote_w, ARRAY_SIZE( remote_w ) ) &&
+         save_parse_utc( remote_w, remote_file ) ) info.time[1] = filetime_to_unix( &remote_file );
+    info.bytes[0] = state_total_size( state );
+    info.bytes[1] = state_total_size( &remote_state );
     gate.release();
-    choice = GetSaveTransport( provider ).ResolveConflict( text );
+    choice = GetSaveTransport( provider ).ResolveConflict( info );
     if ( FAILED( hr = gate.acquire() ) ) { free_state( &remote_state ); free( cloud.auth ); free( current.auth ); return hr; }
     if ( choice != SaveConflictChoice::Local && choice != SaveConflictChoice::Cloud )
     { hr = E_GS_CONTAINER_NOT_IN_SYNC; goto done; }

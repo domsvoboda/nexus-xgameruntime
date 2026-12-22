@@ -6,6 +6,7 @@
 #include <string.h>
 #include <wchar.h>
 #include "../../src/Runtime/DlcDiagnostics.h"
+#include "../../src/System/Store/LicenseDiagnostics.h"
 
 static unsigned checks, failures;
 static WCHAR capture_path[MAX_PATH];
@@ -329,8 +330,39 @@ static void test_budget_concurrency()
                nexus_dlc_diagnostic_records <= ( LONG )NEXUS_DLC_DIAGNOSTIC_MAX_RECORDS );
 }
 
+static void test_license_stream()
+{
+    char buffer[8192];
+    const char *flag = "NEXUS_STORE_LICENSE_DIAGNOSTICS";
+    set_flag( "1" );
+    start_capture();
+    const char *off[] = { NULL, "0", "11", "true", "1 " };
+    for ( const char *value : off )
+    {
+        SetEnvironmentVariableA( flag, value );
+        license_trace( license_api::preview, "B00000000001", license_source::live, S_OK );
+    }
+    clear_flag();
+    SetEnvironmentVariableA( flag, "1" );
+    license_trace( license_api::preview, "B0000\n000001", license_source::live, S_OK );
+    license_trace( license_api::preview, "B00000000001", license_source::live, E_NOTIMPL );
+    license_trace( license_api::durable, "B00000000001", license_source::live, E_ACCESSDENIED );
+    SetLastError( 1234 );
+    license_trace( license_api::package, "B00000000002", license_source::prefetch, S_OK );
+    CHECK( "license-last-error", GetLastError() == 1234 );
+    license_trace_count = 256;
+    license_trace( license_api::package, "B00000000002", license_source::live, S_OK );
+    stop_capture();
+    SetEnvironmentVariableA( flag, NULL );
+    CHECK( "license-schema", read_capture( buffer, sizeof( buffer ) ) > 0 &&
+           !strcmp( buffer, "NEXUS_STORE_LICENSE_V1 preview B00000000001 live 80004001\n"
+                            "NEXUS_STORE_LICENSE_V1 durable B00000000001 live 80070005\n"
+                            "NEXUS_STORE_LICENSE_V1 package B00000000002 prefetch 00000000\n" ) );
+}
+
 int main()
 {
+    test_license_stream();
     test_default_off();
     test_strict_flag();
     test_unknown_stage();

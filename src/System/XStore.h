@@ -164,3 +164,4 @@ public:
     HRESULT WINAPI XStoreShowGiftingUIResult( XAsyncBlock *async ) override;
 };
 IXStoreImpl *GetStoreInterface() noexcept;
+void xstore_prefetch_start( void );

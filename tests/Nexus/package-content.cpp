@@ -7,7 +7,17 @@
 #include <string.h>
 #include <new>
 #include <libxml/xmlerror.h>
+#include "../../src/System/XPackage.h"
+static bool fail_terminal_enumeration;
+static BOOL fixture_find_next( HANDLE handle, WIN32_FIND_DATAW *entry )
+{
+    BOOL ok = FindNextFileW( handle, entry );
+    if ( !ok && fail_terminal_enumeration && GetLastError() == ERROR_NO_MORE_FILES ) SetLastError( ERROR_READ_FAULT );
+    return ok;
+}
+#define FindNextFileW fixture_find_next
 #include "../../src/System/XPackage.cpp"
+#undef FindNextFileW
 #include <xstore.h>
 
 static unsigned checks, failures, visits, expected;
@@ -275,6 +285,62 @@ static void current_child( const WCHAR *executable, BOOL missing, BOOL knownGame
     CloseHandle( process.hThread );
 }
 
+static BOOLEAN WINAPI crowded_visit( void *, const XPackageDetails * )
+{
+    ++visits;
+    return TRUE;
+}
+
+static void crowded_roots_fixture()
+{
+    WCHAR base[MAX_PATH], parent[MAX_PATH], game[MAX_PATH], binaries[MAX_PATH], roots[MAX_PATH], executable[MAX_PATH];
+    WCHAR original[MAX_PATH], filler[MAX_PATH], config[MAX_PATH], saved[MAX_PATH];
+    STARTUPINFOW startup = { 0 };
+    PROCESS_INFORMATION process = { 0 };
+    WCHAR command[MAX_PATH + 64];
+    DWORD code = 99, wait;
+    int i;
+    swprintf( base, MAX_PATH, L"%lsnexus-crowded-%lu-%lu", folder, GetCurrentProcessId(), GetTickCount() );
+    CHECK( "crowded-root-base", CreateDirectoryW( base, NULL ) );
+    content_join( base, L"parent", parent );
+    content_join( base, L"roots", roots );
+    content_join( parent, L"game", game );
+    content_join( game, L"Binaries", binaries );
+    CHECK( "crowded-root-dirs", CreateDirectoryW( parent, NULL ) && CreateDirectoryW( roots, NULL ) &&
+                                     CreateDirectoryW( game, NULL ) && CreateDirectoryW( binaries, NULL ) );
+    for ( i = 0; i < 520; ++i )
+    {
+        swprintf( filler, ARRAY_SIZE( filler ), L"%ls\\filler-%03d", parent, i );
+        CreateDirectoryW( filler, NULL );
+    }
+    content_join( game, L"MicrosoftGame.config", config );
+    write_text( config, "<Game><Identity Name=\"Nexus.Base\" Publisher=\"CN=Probe\"/></Game>" );
+    memcpy( saved, folder, sizeof( folder ) );
+    wcsncpy( folder, roots, MAX_PATH - 1 );
+    folder[MAX_PATH - 1] = 0;
+    fixture( L"crowded-dlc", "Nexus.Dlc.One", "D00000000001", "Nexus.Base", "B00000000001", 21, FALSE );
+    memcpy( folder, saved, sizeof( folder ) );
+    content_join( binaries, L"crowded.exe", executable );
+    CHECK( "crowded-root-self",
+           GetModuleFileNameW( NULL, original, MAX_PATH ) && CopyFileW( original, executable, TRUE ) );
+    SetEnvironmentVariableW( L"XODUS_CONTENT_ROOTS", roots );
+    swprintf( command, ARRAY_SIZE( command ), L"\"%ls\" --content-roots-crowded", executable );
+    startup.cb = sizeof( startup );
+    CHECK( "crowded-root-child-start",
+           CreateProcessW( executable, command, NULL, NULL, FALSE, 0, NULL, NULL, &startup, &process ) );
+    if ( process.hProcess )
+    {
+        wait = WaitForSingleObject( process.hProcess, 15000 );
+        CHECK( "crowded-root-child-finished", wait == WAIT_OBJECT_0 );
+        if ( wait != WAIT_OBJECT_0 ) TerminateProcess( process.hProcess, 77 );
+        GetExitCodeProcess( process.hProcess, &code );
+        CHECK( "crowded-root-child-pass", code == 0 );
+        CloseHandle( process.hProcess );
+        CloseHandle( process.hThread );
+    }
+    SetEnvironmentVariableW( L"XODUS_CONTENT_ROOTS", folder );
+}
+
 static void current_fixtures( void )
 {
     WCHAR root[MAX_PATH], nested[MAX_PATH], executable[MAX_PATH], original[MAX_PATH], file[MAX_PATH];
@@ -351,6 +417,12 @@ static void actual_runtime( const char *child, BOOL knownGame = TRUE )
     CHECK( "runtime-query-package-class-as-iid", query( CLSID_XPackageImpl, CLSID_XPackageImpl,
            reinterpret_cast<void **>( &legacy ) ) == S_OK && legacy == package );
     if ( legacy ) legacy->Release();
+    static const GUID legacy_gdk_iid =
+        { 0x9899272d, 0xa086, 0x4c47, { 0xb1, 0x36, 0x6e, 0xbe, 0x37, 0xd8, 0x9a, 0x94 } };
+    void *legacy_gdk = nullptr;
+    CHECK( "runtime-query-package-legacy-gdk", query( CLSID_XPackageImpl, legacy_gdk_iid, &legacy_gdk ) == S_OK &&
+                                                   legacy_gdk == package );
+    if ( legacy_gdk ) static_cast<IUnknown *>( legacy_gdk )->Release();
     IUnknown *unknown = nullptr;
     CHECK( "runtime-query-package-iunknown", query( CLSID_XPackageImpl, IID_IUnknown,
            reinterpret_cast<void **>( &unknown ) ) == S_OK && unknown );
@@ -1769,9 +1841,206 @@ static void test_deployed_dlc_containers()
     SetEnvironmentVariableW( L"XODUS_CONTENT_ROOTS", NULL );
 }
 
+/* Report 778: the launcher omits the Windows PRI/localized shell registration
+ * resources from some downloaded add-ons. That exemption is limited to
+ * resources.pri and resources\*.* in a Registration chunk whose declared
+ * source and destination agree. Required chunks and linked resources remain
+ * invalid. */
+static void test_optional_registration_resources()
+{
+    configure( main_config );
+    WCHAR root[MAX_PATH], layout[MAX_PATH], file[MAX_PATH], data[MAX_PATH], resources[MAX_PATH], real[MAX_PATH];
+    content_package package{};
+    const std::string optional_layout =
+        "<Package><Chunk Id=\"Registration\">"
+        "<FileGroup SourcePath=\".\" DestinationPath=\".\" Include=\"MicrosoftGame.Config\"/>"
+        "<FileGroup SourcePath=\".\" DestinationPath=\".\" Include=\"resources.pri\"/>"
+        "<FileGroup SourcePath=\"resources\" DestinationPath=\"resources\" Include=\"*.*\"/>"
+        "</Chunk><Chunk Id=\"1000\">"
+        "<FileGroup SourcePath=\".\" DestinationPath=\"Data\" Include=\"payload.bin\"/>"
+        "</Chunk></Package>";
+    const std::string ordinary_layout =
+        "<Package><Chunk Id=\"Registration\">"
+        "<FileGroup SourcePath=\".\" DestinationPath=\".\" Include=\"MicrosoftGame.Config\"/>"
+        "<FileGroup SourcePath=\"resources\" DestinationPath=\"resources\" Include=\"*.*\"/>"
+        "</Chunk><Chunk Id=\"1000\">"
+        "<FileGroup SourcePath=\".\" DestinationPath=\".\" Include=\"resources.pri\"/>"
+        "<FileGroup SourcePath=\".\" DestinationPath=\"Data\" Include=\"payload.bin\"/>"
+        "</Chunk></Package>";
+    const std::string mismatched_layout =
+        "<Package><Chunk Id=\"Registration\">"
+        "<FileGroup SourcePath=\".\" DestinationPath=\".\" Include=\"MicrosoftGame.Config\"/>"
+        "<FileGroup SourcePath=\"assets\" DestinationPath=\".\" Include=\"resources.pri\"/>"
+        "<FileGroup SourcePath=\"resources\" DestinationPath=\"resources\" Include=\"*.*\"/>"
+        "</Chunk><Chunk Id=\"1000\">"
+        "<FileGroup SourcePath=\".\" DestinationPath=\"Data\" Include=\"payload.bin\"/>"
+        "</Chunk></Package>";
+
+    fixture( L"optional-registration", "Nexus.RegOptional", "D0000000000F", "Nexus.Base", "B00000000001", 0x79,
+             FALSE );
+    content_join( folder, L"optional-registration", root );
+    content_join( root, L"layout_00000079-1111-2222-3333-444444444444.xml", layout );
+    write_text( layout, optional_layout.c_str() );
+    content_join( root, L"Data", data );
+    CHECK( "optional-registration-data-directory", CreateDirectoryW( data, NULL ) );
+    content_join( data, L"payload.bin", file );
+    write_text( file, "synthetic required payload" );
+    CHECK( "optional-registration-resources-absent", content_load( root, &package ) && package.content );
+    CHECK( "registration-discovered", layout_enumerate( L"optional-registration" ) == 1 );
+    CHECK( "registration-root", SetEnvironmentVariableW( L"XODUS_CONTENT_ROOTS", root ) );
+    WCHAR workspace[MAX_PATH];
+    content_join( folder, L"registration-views", workspace );
+    CHECK( "registration-workspace", CreateDirectoryW( workspace, NULL ) && SetEnvironmentVariableW( L"XODUS_MOUNT_ROOT", workspace ) );
+    auto verify = [&]( bool present ) {
+        package_mount_plan plan;
+        CHECK( "registration-plan", package_mount_read_plan( package, plan ) == S_OK && plan.files.size() == (present ? 4u : 2u) &&
+               plan.destinations.count( L"Data\\payload.bin" ) && plan.destinations.count( L"resources\\en-US.pri" ) == present );
+        mount_fixture_license right;
+        XPackageMountHandle mount = NULL;
+        CHECK( "registration-mount", package_mount_create( package, mount_fixture_right( right ), &mount ) == S_OK && mount );
+        if ( mount )
+        {
+            char path[MAX_PATH * 4]; WCHAR view[MAX_PATH];
+            CHECK( "registration-projected-bytes", package_mount_path( mount, sizeof( path ), path ) == S_OK &&
+                   MultiByteToWideChar( CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, view, MAX_PATH ) &&
+                   mount_fixture_bytes( std::wstring( view ) + L"\\Data\\payload.bin", "synthetic required payload" ) &&
+                   ( !present || mount_fixture_bytes( std::wstring( view ) + L"\\resources\\en-US.pri", "synthetic localized PRI" ) ) );
+            GetPackageInterface()->XPackageCloseMountHandle( mount );
+        }
+        chunk_snapshot *snapshot = NULL;
+        CHECK( "registration-chunks-ready", chunks_load( package.identifier, TRUE, &snapshot ) == S_OK && snapshot &&
+               snapshot->registration == XPackageChunkAvailability::Ready && snapshot->count == 1 &&
+               snapshot->chunks[0].availability == XPackageChunkAvailability::Ready && snapshot->file_count == plan.files.size() );
+        chunks_free( snapshot );
+        installation_monitor monitor{}; strcpy( monitor.identifier, package.identifier );
+        XPackageInstallationProgress progress{};
+        CHECK( "registration-completed", installation_snapshot( &monitor, &progress ) == S_OK && progress.completed && progress.launchable &&
+               plan.bytes && progress.totalBytes == plan.bytes && progress.installedBytes == plan.bytes );
+    };
+    verify( false );
+    std::string normalized = optional_layout;
+    normalized.replace( normalized.find( "SourcePath=\"resources\"" ), strlen( "SourcePath=\"resources\"" ), "SourcePath=\"./RESOURCES/\"" );
+    write_text( layout, normalized.c_str() );
+    CHECK( "registration-normalized-locations", content_load( root, &package ) );
+    verify( false );
+    write_text( layout, optional_layout.c_str() );
+
+    content_join( root, L"resources.pri", file );
+    write_text( file, "synthetic root PRI" );
+    content_join( root, L"resources", resources );
+    CHECK( "optional-registration-resources-directory", CreateDirectoryW( resources, NULL ) );
+    content_join( resources, L"en-US.pri", file );
+    write_text( file, "synthetic localized PRI" );
+    CHECK( "optional-registration-resources-present", content_load( root, &package ) && package.content );
+    verify( true );
+    HANDLE locked = CreateFileW( file, GENERIC_READ, 0, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL );
+    CHECK( "registration-locked-rejected", locked != INVALID_HANDLE_VALUE && !content_load( root, &package ) );
+    if ( locked != INVALID_HANDLE_VALUE ) CloseHandle( locked );
+    content_join( resources, L"noExtension", real );
+    CHECK( "registration-extensionless-directory", CreateDirectoryW( real, NULL ) );
+    content_join( resources, L"skip.BAD", file );
+    CHECK( "registration-matched-directory", CreateDirectoryW( file, NULL ) && !content_load( root, &package ) );
+    std::string filtered = optional_layout;
+    filtered.insert( filtered.find( "Include=\"*.*\"" ), "Exclude=\"s?ip.*\" " );
+    write_text( layout, filtered.c_str() );
+    CHECK( "registration-exclude-before-validation", content_load( root, &package ) );
+    verify( true );
+    std::string bad_exclude = filtered;
+    bad_exclude.replace( bad_exclude.find( "s?ip.*" ), 6, "../escape" );
+    write_text( layout, bad_exclude.c_str() );
+    CHECK( "registration-invalid-exclusion", !content_load( root, &package ) );
+    CHECK( "registration-remove-ignored-directories", RemoveDirectoryW( real ) && RemoveDirectoryW( file ) );
+    write_text( layout, optional_layout.c_str() );
+
+    /* A real entry is returned before the injected terminal error. Test the
+     * file-group reader directly so another enumeration cannot mask the bug. */
+    content_join( root, L"fixture.xvd", file ); write_text( file, "container" );
+    for ( const char *declaration : { "<Package><Chunk Id='Registration'><FileGroup SourcePath='.' Include='resources.pri'/></Chunk></Package>",
+                                     "<Package><Chunk Marker='Launch'><FileGroup SourcePath='.' DestinationPath='.' Include='*.xvd'/></Chunk></Package>" } )
+    {
+        auto doc = xmlReadMemory( declaration, strlen( declaration ), NULL, NULL, 0 ); UINT groups = 0;
+        CHECK( "registration-enumeration-control", doc && content_layout_files( root, xmlDocGetRootElement( doc ), 0, &groups, CONTENT_LAYOUT_EXTRACTED ) );
+        fail_terminal_enumeration = true; groups = 0;
+        CHECK( "registration-terminal-read-error", doc && !content_layout_files( root, xmlDocGetRootElement( doc ), 0, &groups, CONTENT_LAYOUT_EXTRACTED ) );
+        fail_terminal_enumeration = false; xmlFreeDoc( doc );
+    }
+
+    /* A linked resources directory must not hide behind the optional rule. */
+    content_join( resources, L"en-US.pri", file );
+    CHECK( "optional-registration-remove-resource-file", DeleteFileW( file ) );
+    CHECK( "optional-registration-remove-resources", RemoveDirectoryW( resources ) );
+    content_join( root, L"resources-real", real );
+    CHECK( "optional-registration-real-directory", CreateDirectoryW( real, NULL ) );
+    content_join( real, L"en-US.pri", file );
+    write_text( file, "synthetic localized PRI" );
+    content_join( root, L"resources", resources );
+    CHECK( "optional-registration-symlink-directory",
+           CreateSymbolicLinkW( resources, real,
+                                SYMBOLIC_LINK_FLAG_DIRECTORY | SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE ) );
+    CHECK( "optional-registration-symlink-directory-rejected", !content_load( root, &package ) );
+    CHECK( "optional-registration-remove-symlink-directory", RemoveDirectoryW( resources ) );
+    content_join( real, L"en-US.pri", file );
+    CHECK( "optional-registration-remove-real-file", DeleteFileW( file ) );
+    CHECK( "optional-registration-remove-real-directory", RemoveDirectoryW( real ) );
+
+    /* A linked resources.pri file must not be accepted either. */
+    content_join( root, L"resources", resources );
+    CHECK( "optional-registration-restore-directory", CreateDirectoryW( resources, NULL ) );
+    content_join( resources, L"en-US.pri", file );
+    write_text( file, "synthetic localized PRI" );
+    content_join( root, L"resources.pri", file );
+    CHECK( "optional-registration-remove-root-pri", DeleteFileW( file ) );
+    content_join( root, L"resources-real.pri", real );
+    write_text( real, "synthetic PRI target" );
+    CHECK( "optional-registration-symlink-file",
+           CreateSymbolicLinkW( file, real, SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE ) );
+    CHECK( "optional-registration-symlink-file-rejected", !content_load( root, &package ) );
+    CHECK( "optional-registration-remove-symlink-file", DeleteFileW( file ) );
+    CHECK( "optional-registration-remove-pri-target", DeleteFileW( real ) );
+
+    /* The same missing file is required outside the Registration chunk. */
+    write_text( layout, ordinary_layout.c_str() );
+    CHECK( "optional-registration-ordinary-chunk-required", !content_load( root, &package ) );
+    write_text( layout, mismatched_layout.c_str() );
+    CHECK( "optional-registration-source-destination-mismatch-required", !content_load( root, &package ) );
+    std::string prefixed = optional_layout;
+    prefixed.insert( prefixed.find( "resources.pri" ), "other/" );
+    write_text( layout, prefixed.c_str() );
+    CHECK( "registration-prefixed-resource-required", !content_load( root, &package ) );
+    std::string empty_destination = optional_layout;
+    empty_destination.replace( empty_destination.find( "DestinationPath=\".\" Include=\"resources.pri\"" ), strlen( "DestinationPath=\".\"" ), "DestinationPath=\"\"" );
+    write_text( layout, empty_destination.c_str() );
+    CHECK( "registration-existing-empty-destination-rejection", !content_load( root, &package ) );
+    write_text( layout, optional_layout.c_str() );
+    CHECK( "registration-required-control", content_load( root, &package ) );
+    content_package admitted = package;
+
+    /* The ordinary required payload is still mandatory. */
+    content_join( data, L"payload.bin", file );
+    CHECK( "optional-registration-remove-payload", DeleteFileW( file ) );
+    CHECK( "optional-registration-required-payload-rejected", !content_load( root, &package ) );
+    package_mount_plan rejected_plan;
+    CHECK( "registration-no-mount-missing-required", FAILED( package_mount_read_plan( admitted, rejected_plan ) ) );
+    installation_monitor missing{}; strcpy( missing.identifier, admitted.identifier );
+    XPackageInstallationProgress incomplete{};
+    CHECK( "registration-no-completion-missing-required", FAILED( installation_snapshot( &missing, &incomplete ) ) && !incomplete.completed );
+    CHECK( "registration-cleared", SetEnvironmentVariableW( L"XODUS_CONTENT_ROOTS", NULL ) &&
+           SetEnvironmentVariableW( L"XODUS_MOUNT_ROOT", NULL ) && RemoveDirectoryW( workspace ) );
+}
+
 int main( int argc, char **argv )
 {
     WCHAR temporary[MAX_PATH];
+    if ( argc == 2 && !strcmp( argv[1], "--content-roots-crowded" ) )
+    {
+        configure( main_config );
+        visits = 0;
+        CHECK( "crowded-roots-enumerate",
+               enumerate_content_packages( XPackageEnumerationScope::ThisOnly, NULL, crowded_visit ) == S_OK );
+        CHECK( "crowded-roots-found", visits == 1 );
+        printf( "CROWDED ROOTS CHECKS %u FAILURES %u\n", checks, failures );
+        return failures ? 1 : 0;
+    }
     if ( argc >= 2 && ( !strcmp( argv[1], "--chunks-current" ) || !strcmp( argv[1], "--chunks-missing" ) ) )
     {
         actual_runtime( argv[1], argc < 3 || strcmp( argv[2], "--kind-unknown" ) );
@@ -1787,6 +2056,12 @@ int main( int argc, char **argv )
     GetTempPathW( MAX_PATH, temporary );
     swprintf( folder, MAX_PATH, L"%lsnexus-content-%lu-%lu", temporary, GetCurrentProcessId(), GetTickCount() );
     CHECK( "fixture-directory", CreateDirectoryW( folder, NULL ) );
+    if ( argc == 2 && !strcmp( argv[1], "--optional-registration-only" ) )
+    {
+        test_optional_registration_resources();
+        printf( "OPTIONAL REGISTRATION CHECKS %u FAILURES %u\n", checks, failures );
+        return failures ? 1 : 0;
+    }
     if ( argc == 2 && !strcmp( argv[1], "--deployed-dlc-containers-only" ) )
     {
         test_deployed_dlc_containers();
@@ -1821,6 +2096,7 @@ int main( int argc, char **argv )
         return failures ? 1 : 0;
     }
     helpers();
+    crowded_roots_fixture();
     actual_runtime( NULL );
     current_fixtures();
     test_mount_projection();
@@ -1829,6 +2105,7 @@ int main( int argc, char **argv )
     test_deployed_host_source();
     test_layout_size();
     test_deployed_dlc_containers();
+    test_optional_registration_resources();
     printf( "CHECKS %u FAILURES %u\n", checks, failures );
     return failures ? 1 : 0;
 }

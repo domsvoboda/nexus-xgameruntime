@@ -28,9 +28,13 @@ public:
     UserTransport &transport;
     nexus::user::AuthorizationCache authorizationCache;
     SRWLOCK privilegeLock{};
+    CONDITION_VARIABLE privilegeRefreshWake{};
     BYTE grantedPrivileges[256]{};
     BOOL privilegesKnown{};
     ULONGLONG privilegesCheckedAt{};
+    ULONGLONG privilegeRevision{};
+    bool privilegeRefreshPending{}, privilegeRefreshAttempted{}, privilegeRefreshStopped{};
+    std::atomic<bool> privilegeRefreshCancelled{ false }; // The currently armed operation, not the user.
     LONG ref{};
     std::atomic<bool> cancelled{ false };
 
@@ -78,6 +82,7 @@ public:
     HRESULT SignInOffline( HRESULT failure ) noexcept;
     HRESULT CachePrivileges( const WCHAR *xid, UINT32 xidSize, const WCHAR *privileges, UINT32 privilegesSize );
     HRESULT CheckPrivilege( XUserPrivilege privilege, BOOLEAN *granted, XUserPrivilegeDenyReason *reason );
+    void StopPrivilegeRefresh() noexcept;
     BOOLEAN IsStoreUser();
     ULONG WINAPI AddRef();
     ULONG WINAPI Release();
@@ -87,6 +92,10 @@ public:
     HRESULT GetPresenceAuthorization( const char *url, char **auth, UINT32 *signatureVersion, UINT32 expectedTitle );
     HRESULT WINAPI GetSignature( UINT32 version, const char *method, const char *url, const char *auth, UINT32 bodySize,
                                  const void *body, char signature[104] );
+
+private:
+    void SchedulePrivilegeRefresh() noexcept;
 };
 
 HRESULT WaitForUserSignInWorkers( DWORD timeout ) noexcept;
+void StopUserPrivilegeRefresh() noexcept;
