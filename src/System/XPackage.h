@@ -13,8 +13,12 @@ public:
         *out = nullptr;
         static constexpr GUID legacy = {
             0xbe3f3e9f, 0xc4b3, 0x424d, { 0x9a, 0x95, 0xd1, 0xaf, 0x06, 0x05, 0x59, 0xa5 } };
+        /* Older GDK package interface (for example Age of Empires III: DE).
+         * It is served by the same common-prefix vtable as the legacy IID. */
+        static constexpr GUID legacy_gdk = {
+            0x9899272d, 0xa086, 0x4c47, { 0xb1, 0x36, 0x6e, 0xbe, 0x37, 0xd8, 0x9a, 0x94 } };
         if ( iid != __uuidof( IUnknown ) && iid != legacy && iid != __uuidof( IXPackageImpl ) &&
-             iid != __uuidof( IXPackageImpl2 ) && iid != __uuidof( IXPackageImpl3 ) &&
+             iid != legacy_gdk && iid != __uuidof( IXPackageImpl2 ) && iid != __uuidof( IXPackageImpl3 ) &&
              iid != __uuidof( IXPackageImpl4 ) )
             return E_NOINTERFACE;
         *out = static_cast<IXPackageImpl4 *>( this );

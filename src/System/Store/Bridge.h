@@ -10,4 +10,5 @@ HRESULT xodus_store_license_xml( const char *, SIZE_T, char ** );
 HRESULT xodus_store_license_xml( const char *, SIZE_T, char **, LONG *, ULONGLONG );
 HRESULT xodus_store_license_xml( const char *, SIZE_T, char **, LONG *, ULONGLONG,
                                  struct store_collection_metadata * );
+HRESULT xodus_store_license_session_binding( char **binding );
 void xodus_store_license_note( const char *, HRESULT );

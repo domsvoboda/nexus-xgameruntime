@@ -41,6 +41,7 @@
 #include "Runtime/Configuration.h"
 #include "Runtime/Shutdown.h"
 #include "System/User/Presence.h"
+#include "System/User/XUser.h"
 #include <xpersistentlocalstorage.h>
 #include "Runtime/StoreDiagnostics.h"
 
@@ -202,6 +203,7 @@ HRESULT WINAPI NexusRegisterCloudShutdown(nexus::CloudShutdownCallback callback,
 HRESULT WINAPI UninitializeApiImpl()
 {
     nexus::presence::Stop();
+    StopUserPrivilegeRefresh();
     /* Explicit process shutdown is the only place that retires the persistent
      * save sessions and joins their background workers. Not DllMain. A live
      * handle or in-flight first open returns E_PENDING without freeing it; the

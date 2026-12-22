@@ -21,7 +21,7 @@ const probes = [
     ['nexus_package-identity', 15], ['nexus_package-legacy', 175], ['nexus_package-chunks', 312],
     ['nexus_package-content',423], ['nexus_package-installed',110], ['nexus_package-monitors', 362], ['nexus_package-progress-bytes', 115],
     ['nexus_package-selection', 750],
-    ['nexus_gamesave-sync', 4073], ['nexus_gamesave-conflict-ui', 51], ['nexus_gamesave-transfer', 263], ['nexus_gamesave-commit', 183], ['nexus_gamesave-atomic', 598], ['nexus_gamesave-index', 1316], ['nexus_gamesave-fencing', 251], ['nexus_gamesave-lifecycle', 179], ['nexus_gamesave-files', 26],
+    ['nexus_gamesave-sync', 4245], ['nexus_gamesave-conflict-ui', 101], ['nexus_gamesave-lock-ui', 190], ['nexus_gamesave-transfer', 263], ['nexus_gamesave-commit', 183], ['nexus_gamesave-atomic', 598], ['nexus_gamesave-index', 1316], ['nexus_gamesave-fencing', 251], ['nexus_gamesave-lifecycle', 192], ['nexus_gamesave-files', 26],
     ['nexus_gamesave-file-paths', 55], ['nexus_gamesave-parallel', 70],
     ['nexus_game-invitations', 56, ['--component']],
     ['nexus_connectivity-events', 359],
@@ -154,7 +154,7 @@ try {
     }
     const localSaves = execute('gamesave-local-only', 'wine', [path.join(bin, 'nexus_gamesave-lifecycle.exe'), '--local-only']);
     const localChecks = localSaves.match(/CHECKS (\d+) FAILURES 0/);
-    if (!localChecks || Number(localChecks[1]) < 20 || !localSaves.includes('cloud disabled by XODUS_SAVE_SYNC=none'))
+    if (!localChecks || Number(localChecks[1]) < 21 || !localSaves.includes('cloud disabled by XODUS_SAVE_SYNC=none'))
         throw Error('Explicit local-only legacy save regression failed');
     proof.results.push({name:'gamesave-local-only',checks:Number(localChecks[1]),failures:0});
 

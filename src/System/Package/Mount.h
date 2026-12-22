@@ -95,79 +95,6 @@ static BOOL package_mount_directory( const WCHAR *root, const std::wstring &rela
     return TRUE;
 }
 
-/* Exclude follows the launcher/layout rule: a relative component pattern with
- * wildcards allowed per component, compared against the Include prefix and the
- * matched leaf name. It never names a host path, so no filesystem walk occurs. */
-static BOOL package_mount_same_char( WCHAR a, WCHAR b )
-{
-    return CompareStringOrdinal( &a, 1, &b, 1, TRUE ) == CSTR_EQUAL;
-}
-
-static BOOL package_mount_pattern( const std::wstring &pattern, const std::wstring &value )
-{
-    SIZE_T p = 0, v = 0, star = std::wstring::npos, retry = 0;
-    while ( v < value.size() )
-    {
-        if ( p < pattern.size() &&
-             ( pattern[p] == L'?' || package_mount_same_char( pattern[p], value[v] ) ) )
-        {
-            ++p;
-            ++v;
-        }
-        else if ( p < pattern.size() && pattern[p] == L'*' )
-        {
-            star = p++;
-            retry = v;
-        }
-        else if ( star != std::wstring::npos )
-        {
-            p = star + 1;
-            v = ++retry;
-        }
-        else
-            return FALSE;
-    }
-    while ( p < pattern.size() && pattern[p] == L'*' )
-        ++p;
-    return p == pattern.size();
-}
-
-static BOOL package_mount_exclude_parts( const char *text, std::vector<std::wstring> &parts )
-{
-    WCHAR wide[MAX_PATH];
-    const WCHAR *p;
-    if ( !text || !*text || strlen( text ) >= MAX_PATH )
-        return FALSE;
-    if ( !MultiByteToWideChar( CP_UTF8, MB_ERR_INVALID_CHARS, text, -1, wide, MAX_PATH ) )
-        return FALSE;
-    if ( ( wide[0] == L'\\' || wide[0] == L'/' ) && ( wide[1] == L'\\' || wide[1] == L'/' ) )
-        return FALSE;
-    for ( p = wide; *p; ++p )
-        if ( *p < 32 || *p == L':' )
-            return FALSE;
-    p = wide;
-    while ( *p == L'\\' || *p == L'/' )
-        ++p;
-    while ( *p )
-    {
-        const WCHAR *end = p;
-        std::wstring part;
-        while ( *end && *end != L'\\' && *end != L'/' )
-            ++end;
-        part.assign( p, end );
-        if ( !part.empty() && part != L"." )
-        {
-            if ( part == L".." )
-                return FALSE;
-            parts.push_back( std::move( part ) );
-        }
-        p = *end ? end + 1 : end;
-    }
-    /* "." or a single root separator normalizes to no components, exactly like
-     * the launcher layoutParts result. That means no exclusions, not an error. */
-    return TRUE;
-}
-
 static BOOL package_mount_excluded( const std::vector<std::wstring> &parts, const std::wstring &directory,
                                     const WCHAR *name )
 {
@@ -186,9 +113,29 @@ static BOOL package_mount_excluded( const std::vector<std::wstring> &parts, cons
     if ( parts.size() != relative.size() )
         return FALSE;
     for ( i = 0; i < parts.size(); ++i )
-        if ( !package_mount_pattern( parts[i], relative[i] ) )
+        if ( !content_pattern( parts[i], relative[i] ) )
             return FALSE;
     return TRUE;
+}
+
+static HRESULT package_mount_add( package_mount_plan &plan, const std::wstring &target, const std::wstring &path, UINT64 size )
+{
+    auto previous = plan.destinations.find( target );
+    if ( previous != plan.destinations.end() )
+    {
+        const auto &file = plan.files[previous->second];
+        if ( file.source != path || file.bytes != size )
+            return HRESULT_FROM_WIN32( ERROR_INVALID_DATA );
+    }
+    else
+    {
+        if ( plan.files.size() == 65536 || UINT64_MAX - plan.bytes < size )
+            return HRESULT_FROM_WIN32( ERROR_MORE_DATA );
+        plan.destinations.emplace( target, plan.files.size() );
+        plan.files.push_back( { path, target, size } );
+        plan.bytes += size;
+    }
+    return S_OK;
 }
 
 static HRESULT package_mount_collect( const WCHAR *root, xmlNodePtr node, UINT depth, package_mount_plan &plan,
@@ -214,7 +161,7 @@ static HRESULT package_mount_collect( const WCHAR *root, xmlNodePtr node, UINT d
             /* A producer may emit the optional attribute with an empty value.
              * The launcher treats absent or empty Exclude as no exclusions. */
             if ( exclude && *exclude.get() &&
-                 !package_mount_exclude_parts( ( const char * )exclude.get(), exclude_parts ) )
+                 !content_exclude_parts( ( const char * )exclude.get(), exclude_parts ) )
                 return E_INVALIDARG;
             if ( !content_text( node, "Include", include, sizeof( include ) ) ||
                  !content_relative( include, TRUE ) ||
@@ -242,7 +189,17 @@ static HRESULT package_mount_collect( const WCHAR *root, xmlNodePtr node, UINT d
             }
             else if ( !content_text( node, "SourcePath", source, sizeof( source ) ) ||
                       !package_mount_relative( source, TRUE, source_relative ) )
-                return E_INVALIDARG;
+                 return E_INVALIDARG;
+            if ( content_registration_resource( node, include ) )
+            {
+                HRESULT hr = content_visit_registration( root, node, [&]( const WCHAR *name, const WCHAR *path, UINT64 size ) {
+                    return package_mount_add( plan, destination_relative.empty() ? name : destination_relative + L"\\" + name, path, size );
+                } );
+                if ( FAILED( hr ) ) return hr;
+                hr = package_mount_collect( root, node->children, depth + 1, plan, coordinate );
+                if ( FAILED( hr ) ) return hr;
+                continue;
+            }
             if ( *prefix )
             {
                 if ( !package_mount_relative( prefix, FALSE, include_directory ) )
@@ -296,21 +253,8 @@ static HRESULT package_mount_collect( const WCHAR *root, xmlNodePtr node, UINT d
                 if ( target.size() >= MAX_PATH || path.size() >= MAX_PATH )
                     return E_INVALIDARG;
                 UINT64 size = ( ( UINT64 )found.nFileSizeHigh << 32 ) | found.nFileSizeLow;
-                auto previous = plan.destinations.find( target );
-                if ( previous != plan.destinations.end() )
-                {
-                    const auto &file = plan.files[previous->second];
-                    if ( file.source != path || file.bytes != size )
-                        return HRESULT_FROM_WIN32( ERROR_INVALID_DATA );
-                }
-                else
-                {
-                    if ( plan.files.size() == 65536 || UINT64_MAX - plan.bytes < size )
-                        return HRESULT_FROM_WIN32( ERROR_MORE_DATA );
-                    plan.destinations.emplace( target, plan.files.size() );
-                    plan.files.push_back( { path, target, size } );
-                    plan.bytes += size;
-                }
+                HRESULT hr = package_mount_add( plan, target, path, size );
+                if ( FAILED( hr ) ) return hr;
                 any = TRUE;
             } while ( FindNextFileW( find.value, &found ) );
             if ( GetLastError() != ERROR_NO_MORE_FILES )

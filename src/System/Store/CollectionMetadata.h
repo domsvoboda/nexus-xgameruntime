@@ -24,6 +24,7 @@ struct store_collection_metadata
 {
     UINT32 count;
     struct store_collection_item items[STORE_COLLECTION_MAX_ITEMS];
+    char session_binding[257];
 };
 
 static BOOL store_collection_alnum( const char *text, SIZE_T length )

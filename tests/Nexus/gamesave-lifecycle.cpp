@@ -127,6 +127,60 @@ static void identity_separation( void )
     close_provider( scid );
     close_provider( user );
 }
+static HANDLE observed_exit;
+static unsigned registrations, removals;
+static LONG WINAPI register_exit( HANDLE event )
+{
+    if ( !event ) { ++removals; return 0; }
+    ++registrations;
+    return DuplicateHandle( GetCurrentProcess(), event, GetCurrentProcess(), &observed_exit,
+                            SYNCHRONIZE, FALSE, 0 ) ? 0 : -1;
+}
+static LONG WINAPI reject_exit( HANDLE ) { return -1; }
+
+static void exit_event_lifetime()
+{
+    nexus::PendingUploads test;
+    CHECK( "exit-unsupported", !test.begin( nullptr ) );
+    CHECK( "exit-register-failed", !test.begin( reject_exit ) && !test.count && !test.done );
+    auto a = device( FALSE, "wait-a" ), b = device( FALSE, "wait-b" );
+    prepare_unstarted_queue( a ); prepare_unstarted_queue( b );
+    a->pending_shutdown = b->pending_shutdown = register_exit;
+    CHECK( "exit-first", write_progress( a, "first" ) == S_OK );
+    CHECK( "exit-replace", write_progress( a, "second" ) == S_OK && registrations == 1 && !removals );
+    CHECK( "exit-another-provider", write_progress( b, "other" ) == S_OK && registrations == 1 );
+    finish_unstarted_queue( a );
+    CHECK( "exit-still-pending", WaitForSingleObject( observed_exit, 0 ) == WAIT_TIMEOUT );
+    finish_unstarted_queue( b );
+    CHECK( "exit-cancel-last", WaitForSingleObject( observed_exit, 0 ) == WAIT_OBJECT_0 && removals == 1 );
+    CloseHandle( observed_exit );
+    destroy_provider( a ); destroy_provider( b );
+    CHECK( "exit-before-playfab", test.begin( register_exit ) );
+    test.reserveForBridge();
+    test.finish();
+    CHECK( "exit-respect-playfab", !test.begin( register_exit ) && removals == 1 && registrations == 2 &&
+           WaitForSingleObject( observed_exit, 0 ) == WAIT_OBJECT_0 );
+    CloseHandle( observed_exit );
+}
+
+/* Optional Nexus Wine integration probe. Exit without explicit shutdown while
+ * the fake network is blocked. Inspect the durable index after process exit. */
+static int exit_during_upload( bool control )
+{
+    auto p = device( FALSE, "exit" );
+    if ( FAILED( start_cloud_provider( p, FALSE ) ) || !p->upload_thread || !p->pending_shutdown ) return 2;
+    if ( control ) p->pending_shutdown = nullptr;
+    remote.entered = CreateEventW( nullptr, TRUE, FALSE, nullptr );
+    remote.resume = CreateWaitableTimerW( nullptr, TRUE, nullptr );
+    if ( !remote.entered || !remote.resume || FAILED( write_progress( p, "last-update" ) ) ||
+         WaitForSingleObject( remote.entered, 5000 ) != WAIT_OBJECT_0 ) return 3;
+    printf( "EXIT-PROBE control=%d pending=%u\n", control, nexus::pendingUploads.count );
+    LARGE_INTEGER delay;
+    delay.QuadPart = -10000000;
+    if ( !SetWaitableTimer( remote.resume, &delay, 0, nullptr, nullptr, FALSE ) ) return 4;
+    ExitProcess( 0 );
+}
+
 static void worker_survives_logical_close( void )
 {
     printf( "CASE background worker survives logical close and explicit shutdown\n" );
@@ -140,6 +194,7 @@ static void worker_survives_logical_close( void )
     provider->cloud = TRUE;
     strcpy( provider->base, "https://fixture.invalid" );
     seed( provider, "worker-progress", TRUE );
+    provider->pending_shutdown = register_exit;
     start_uploads( provider );
     save_session_publish( provider );
     for ( unsigned spin = 0; spin < 100 && save_live_workers != 1; spin++ ) Sleep( 10 );
@@ -155,7 +210,10 @@ static void worker_survives_logical_close( void )
     CHECK( "lifecycle-close-does-not-join", WaitForSingleObject( closing, 1000 ) == WAIT_OBJECT_0 &&
                                             GetTickCount64() - close_start < 500 );
     CHECK( "lifecycle-close-does-not-stop-worker", save_live_workers == 1 && provider->logical_refs == 0 );
+    CHECK( "exit-blocked-in-flight", WaitForSingleObject( observed_exit, 0 ) == WAIT_TIMEOUT );
     SetEvent( remote.resume );
+    CHECK( "exit-finished", WaitForSingleObject( observed_exit, 5000 ) == WAIT_OBJECT_0 );
+    CloseHandle( observed_exit );
     /* The worker held cloud_cs across the blocked request. Synchronize here
      * before reading fake server state: manifest PUT starts before unlock and
      * the final dirty-index acknowledgement, and is not a completion signal. */
@@ -574,6 +632,8 @@ static void configured_initializer_stays_local()
     CHECK( "lifecycle-nosync-denies-save-authorization", real.Authorization( NULL, NULL, NULL ) == E_ACCESSDENIED );
     CHECK( "lifecycle-nosync-denies-signed-save-request",
            real.SignedRequest( NULL, NULL, NULL, NULL, NULL, NULL, 0, NULL, NULL, NULL ) == E_ACCESSDENIED );
+    CHECK( "lifecycle-nosync-denies-lease-request",
+           real.LeaseRequest( NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL ) == E_ACCESSDENIED );
     CHECK( "lifecycle-nosync-denies-bounded-save-request",
            real.ReadAtomBounded( NULL, NULL, NULL, NULL, 0, NULL, NULL, NULL, NULL ) == E_ACCESSDENIED );
     CHECK( "lifecycle-nosync-denies-direct-save-request",
@@ -583,7 +643,9 @@ static void configured_initializer_stays_local()
 int main( int argc, char **argv )
 {
     const bool local = argc == 2 && !strcmp( argv[1], "--local-only" );
-    if ( argc != 1 && !local ) return 2;
+    const bool upload = argc == 2 && !strcmp( argv[1], "--exit-upload" );
+    const bool control = argc == 2 && !strcmp( argv[1], "--exit-control" );
+    if ( argc != 1 && !local && !upload && !control ) return 2;
     setvbuf( stdout, NULL, _IONBF, 0 );
     InitializeLogging();
     INITIALIZE_OPTIONS options{};
@@ -595,9 +657,11 @@ int main( int argc, char **argv )
     snprintf( root, sizeof( root ), "%snexus-lifecycle-%lu-%I64u", temp, GetCurrentProcessId(), GetTickCount64() );
     create_directories( root );
     if ( !SetEnvironmentVariableA( "XODUS_SAVE_SYNC", local ? "none" : "auto" ) ) return 2;
+    if ( upload || control ) return exit_during_upload( control );
     if ( local ) configured_initializer_stays_local();
     else
     {
+        exit_event_lifetime();
         configured_initializer_uses_cloud();
         coalesced_first_open();
         identity_separation();

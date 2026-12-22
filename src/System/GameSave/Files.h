@@ -601,6 +601,8 @@ extern "C" void WINAPI XodusSaveFilesMonitor( HWND window, HINSTANCE instance, c
                               .Authorization( provider->user, "http://xboxlive.com", &provider->auth ) ) )
             goto ready;
         {
+            /* User recovery is intentionally disabled here until the helper can
+             * revoke this prompt when its parent XAsync times out or cancels. */
             save_remote_lock gate( provider );
             if ( FAILED( gate.status ) || !cloud_lock( provider ) )
             { hr = FAILED( gate.status ) ? gate.status : E_GS_CONTAINER_NOT_IN_SYNC; goto ready; }
@@ -705,7 +707,8 @@ static HRESULT files_start_session( UINT64 xuid, const char *scid, struct files_
         hr = HRESULT_FROM_WIN32( GetLastError() );
         goto fail;
     }
-    if ( !DuplicateHandle( GetCurrentProcess(), GetCurrentProcess(), GetCurrentProcess(), &parent, SYNCHRONIZE, TRUE,
+    if ( !DuplicateHandle( GetCurrentProcess(), GetCurrentProcess(), GetCurrentProcess(), &parent,
+                           SYNCHRONIZE, TRUE,
                            0 ) )
     {
         hr = HRESULT_FROM_WIN32( GetLastError() );

@@ -146,6 +146,7 @@ struct entitled_snapshot
     UINT32 count;
     UINT64 valid_until;
     UINT64 proof_until; /* Only set after actual signed-receipt verification. */
+    char session_binding[257]; /* Backend session that issued the signed proof. */
     XStoreProduct *products;
 };
 struct entitled_page
@@ -843,3 +844,4 @@ static HRESULT entitled_next( XStoreProductQueryHandle handle, XAsyncBlock *asyn
     entitled_page_release( page );
     return entitled_start( context, async, TRUE );
 }
+#include "Prefetch.h"

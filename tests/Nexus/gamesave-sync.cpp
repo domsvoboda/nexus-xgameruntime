@@ -25,6 +25,15 @@ static char backup_root[2048];
 struct XGameSaveProvider;
 static XGameSaveProvider *conflict_provider;
 static const char *remote_time = "2026-10-22T12:00:00Z";
+static const char *remote_lock_body =
+    "{\"code\":2019,\"source\":\"TitleStorage\",\"description\":\"locked by another client\","
+    "\"data\":{\"FriendlyName\":\"workstation\",\"LockAcquireTime\":\"2026-11-20T09:29:32.8379619Z\"}}";
+static const char *remote_lock_body2;
+static BOOL lock_conflict, lock_conflict_cleared;
+static BOOL lock_release_on_break;
+static unsigned lock_requests, lock_normal_requests, lock_break_requests, lock_dialog_calls;
+static unsigned lock_release_requests, lock_release_notified;
+static SaveLockChoice lock_choice = SaveLockChoice::Cancel;
 #define CHECK( name, expr )                                                                                            \
     do                                                                                                                 \
     {                                                                                                                  \
@@ -46,7 +55,8 @@ public:
                            SIZE_T * ) override;
     void CloseUser( XUserHandle ) override {}
     bool CanResolveConflicts() const override { return resolve_enabled; }
-    SaveConflictChoice ResolveConflict( const WCHAR *details ) override;
+    SaveConflictChoice ResolveConflict( const NexusCloudInfo &details ) override;
+    SaveLockChoice ResolveLockConflict( const WCHAR *friendly, const WCHAR *locked_at ) override;
 };
 static ClosedSaveTransport closedTransport;
 HRESULT ClosedSaveTransport::Authorization( XUserHandle user, const char *relying, char **auth )
@@ -79,8 +89,39 @@ HRESULT ClosedSaveTransport::SignedRequest( XUserHandle user, const char *method
         if ( !resolve_enabled ) return E_ACCESSDENIED;
         if ( strstr( url, "/lock?" ) )
         {
-            *status = ( !strcmp( method, "PUT" ) && reject_lock ) || ( !strcmp( method, "DELETE" ) && fail_release ) ? 503 : 200;
-            response = "{}";
+            if ( !strcmp( method, "PUT" ) )
+            {
+                BOOL breaking = strstr( url, "breakLock=true" ) != NULL;
+                ++lock_requests;
+                if ( !breaking ) ++lock_normal_requests;
+                if ( lock_conflict && !lock_conflict_cleared && !breaking )
+                {
+                    *status = 409;
+                    response = lock_normal_requests > 1 && remote_lock_body2 ? remote_lock_body2 : remote_lock_body;
+                }
+                else
+                {
+                    if ( breaking )
+                    {
+                        ++lock_break_requests;
+                        lock_conflict_cleared = TRUE;
+                        *status = 201;
+                    }
+                    else
+                        *status = reject_lock ? 503 : 200;
+                    response = "{}";
+                }
+            }
+            else
+            {
+                if ( !strcmp( method, "DELETE" ) )
+                {
+                    ++lock_release_requests;
+                    if ( strstr( url, "newSavesUploaded=true" ) ) ++lock_release_notified;
+                }
+                *status = ( !strcmp( method, "DELETE" ) && fail_release ) ? 503 : 200;
+                response = "{}";
+            }
         }
         else if ( !strcmp( method, "PUT" ) && strstr( url, "/Save,savedgame?" ) )
         {
@@ -150,7 +191,7 @@ HRESULT ClosedSaveTransport::SignedRequest( XUserHandle user, const char *method
         response = server_atoms[strrchr( url, '/' ) + 1].c_str();
     else
         return E_ACCESSDENIED;
-    if ( *status != 503 ) *status = 200;
+    if ( *status != 409 && *status != 503 && *status != 201 ) *status = 200;
     *size = strlen( response );
     *out = static_cast<std::remove_reference_t<decltype( *out )>>( malloc( *size + 1 ) );
     if ( !*out ) return E_OUTOFMEMORY;
@@ -221,6 +262,16 @@ static void preserved( struct XGameSaveProvider *provider, BOOL dirty )
     hr = read_file( file, &bytes, &size );
     CHECK( "original-two-preserved", hr == S_OK && size == 7 && !memcmp( bytes, "local-B", 7 ) );
     free( bytes );
+}
+static void seed_local_only( struct XGameSaveProvider *provider )
+{
+    seed( provider, TRUE );
+    container_state state = { 0 };
+    CHECK( "local-only-seed-load", load_state( provider, "Save", &state ) == S_OK );
+    state.remote[0] = 0;
+    for ( UINT32 i = 0; i < state.count; i++ ) state.blobs[i].atom[0] = 0;
+    CHECK( "local-only-seed-save", save_state( provider, &state ) == S_OK );
+    free_state( &state );
 }
 static BOOL count_local( struct XGameSaveProvider *provider, const char *name, void *context )
 {
@@ -420,18 +471,16 @@ static void check_bytes( XGameSaveProvider *provider, const char *name, const ch
     free( data );
 }
 
-SaveConflictChoice ClosedSaveTransport::ResolveConflict( const WCHAR *details )
+SaveConflictChoice ClosedSaveTransport::ResolveConflict( const NexusCloudInfo &details )
 {
     ++dialog_calls;
-    CHECK( "conflict-explicit-choice-text", wcsstr( details, L"LOCAL:" ) && wcsstr( details, L"CLOUD:" ) &&
-           wcsstr( details, L"Cancel" ) && wcsstr( details, L"Both versions are backed up" ) );
-    const WCHAR *path = wcsstr( details, L"backed up in:\n" );
+    CHECK( "conflict-explicit-choice-data", details.mode == NC_CONFLICT && details.name && *details.name &&
+           details.bytes[0] == 14 && details.bytes[1] == 16 );
+    const WCHAR *path = details.backup;
     CHECK( "conflict-backup-location-shown", path != NULL );
     if ( !path ) return SaveConflictChoice::Cancel;
-    path += wcslen( L"backed up in:\n" );
-    const WCHAR *end = wcsstr( path, L"\n\n" );
-    CHECK( "conflict-backup-location-ended", end != NULL );
-    if ( !end ) return SaveConflictChoice::Cancel;
+    const WCHAR *end = path + wcslen( path );
+    CHECK( "conflict-backup-location-valid", end > path && wcsstr( path, L".conflict-" ) );
     memset( backup_root, 0, sizeof( backup_root ) );
     CHECK( "conflict-backup-location-utf8", WideCharToMultiByte( CP_UTF8, 0, path, end - path,
             backup_root, sizeof( backup_root ) - 1, NULL, NULL ) > 0 );
@@ -457,6 +506,15 @@ SaveConflictChoice ClosedSaveTransport::ResolveConflict( const WCHAR *details )
     if ( mutation == 5 ) server_metadata = "{\"atoms\":{\"one\":\"atom-B\",\"two\":\"atom-A\"}}";
     if ( mutation == 6 ) listing_override = "{\"blobs\":[{\"fileName\":\"Save,savedgame\",\"displayName\":\"Save\",\"clientFileTime\":\"2026-10-22T12:00:00Z\"},{\"fileName\":\"Other,savedgame\",\"clientFileTime\":\"2026-10-22T12:00:00Z\"}]}";
     return selected_choice;
+}
+
+SaveLockChoice ClosedSaveTransport::ResolveLockConflict( const WCHAR *friendly, const WCHAR *locked_at )
+{
+    ++lock_dialog_calls;
+    CHECK( "lock-dialog-holder", friendly && !wcscmp( friendly, L"workstation" ) );
+    CHECK( "lock-dialog-time", locked_at && !wcscmp( locked_at, L"2026-11-20T09:29:32.8379619Z" ) );
+    if ( lock_release_on_break && lock_choice == SaveLockChoice::Break ) lock_conflict_cleared = TRUE;
+    return lock_choice;
 }
 
 static void run_conflicts( BOOL files )
@@ -577,6 +635,162 @@ static void run_conflicts( BOOL files )
     resolve_enabled = false; listing_override = NULL;
 }
 
+/* A startup upload alone does not prove that the same provider accepts the
+ * next save. Drain the real worker without a final dirty-upload retry, then
+ * read the result into an empty cache through the closed transport. */
+static void check_post_recovery_save( XGameSaveProvider &provider )
+{
+    CHECK( "recovered-worker", provider.cloud && provider.upload_thread && !provider.lock_recovery );
+    if ( !provider.upload_thread ) return;
+    listing_override = NULL;
+    char name[] = "Save", blob[] = "second.age3Ysav";
+    BYTE payload[] = "new progress";
+    XGameSaveContainer container = { &provider, name };
+    update_op op = { blob, payload, sizeof( payload ) - 1, FALSE };
+    XGameSaveUpdate update = { &container, name, 1, 1, &op };
+    CHECK( "recovered-submit", submit_update( &update ) == S_OK );
+    {
+        save_cs_lock local( &provider.cs );
+        provider.upload_stopping = TRUE;
+        SetEvent( provider.upload_event );
+    }
+    if ( WaitForSingleObject( provider.upload_thread, 30000 ) != WAIT_OBJECT_0 ) ExitProcess( 2 );
+    CloseHandle( provider.upload_thread );
+    CloseHandle( provider.upload_event );
+    provider.upload_thread = provider.upload_event = NULL;
+    DeleteCriticalSection( &provider.cloud_cs );
+    CHECK( "recovered-background-upload", save_puts == 2 && !provider.needs_reconcile );
+    CHECK( "recovered-ordinary-lease", lock_dialog_calls == 1 && lock_normal_requests == 3 &&
+           lock_release_requests == 2 && lock_release_notified == 2 && !provider.locked );
+    container_state state = {};
+    CHECK( "recovered-clean", load_state( &provider, name, &state ) == S_OK && !state.dirty );
+    free_state( &state );
+    check_bytes( &provider, blob, "new progress" );
+    XGameSaveProvider fresh = {};
+    snprintf( fresh.root, sizeof( fresh.root ), "%s-restore", provider.root );
+    strcpy( fresh.base, provider.base );
+    fresh.cloud = TRUE; fresh.user = provider.user; fresh.transport = provider.transport; fresh.quota = SAVE_QUOTA;
+    InitializeCriticalSection( &fresh.cs );
+    create_directories( fresh.root );
+    CHECK( "recovered-restore", cloud_sync( &fresh ) == S_OK && fresh.downloaded == 1 && save_puts == 2 );
+    check_bytes( &fresh, "one", "local-A" );
+    check_bytes( &fresh, "two", "local-B" );
+    check_bytes( &fresh, blob, "new progress" );
+    free( fresh.auth );
+    DeleteCriticalSection( &fresh.cs );
+}
+
+static void run_lock_recovery()
+{
+    struct lock_case
+    {
+        const char *name;
+        BOOL recovery;
+        const char *body;
+        const char *body2;
+        SaveLockChoice choice;
+        BOOL success;
+        unsigned dialogs;
+        unsigned breaks;
+        BOOL release_on_break;
+    };
+    static const lock_case cases[] = {
+        { "break", TRUE, NULL, NULL, SaveLockChoice::Break, TRUE, 1, 1, FALSE },
+        { "released", TRUE, NULL, NULL, SaveLockChoice::Break, TRUE, 1, 0, TRUE },
+        { "cancel", TRUE, NULL, NULL, SaveLockChoice::Cancel, FALSE, 1, 0, FALSE },
+        { "background", FALSE, NULL, NULL, SaveLockChoice::Break, FALSE, 0, 0, FALSE },
+        { "changed-holder", TRUE, NULL,
+          "{\"code\":2019,\"data\":{\"FriendlyName\":\"other-pc\",\"LockAcquireTime\":\"2026-11-20T09:29:33Z\"}}",
+          SaveLockChoice::Break, FALSE, 1, 0, FALSE },
+        { "other-code", TRUE, "{\"code\":2018,\"data\":{\"FriendlyName\":\"workstation\"}}", NULL,
+          SaveLockChoice::Break, FALSE, 0, 0, FALSE },
+        { "missing-data", TRUE, "{\"code\":2019}", NULL, SaveLockChoice::Break, FALSE, 0, 0, FALSE },
+        { "float-code", TRUE,
+          "{\"code\":2019.5,\"data\":{\"FriendlyName\":\"workstation\",\"LockAcquireTime\":\"2026-11-20T09:29:32Z\"}}",
+          NULL, SaveLockChoice::Break, FALSE, 0, 0, FALSE },
+        { "exponent-code", TRUE,
+          "{\"code\":2019e1,\"data\":{\"FriendlyName\":\"workstation\",\"LockAcquireTime\":\"2026-11-20T09:29:32Z\"}}",
+          NULL, SaveLockChoice::Break, FALSE, 0, 0, FALSE },
+        { "incomplete-body", TRUE,
+          "{\"code\":2019,\"data\":{\"FriendlyName\":\"workstation\",\"LockAcquireTime\":\"2026-11-20T09:29:32Z\"}",
+          NULL, SaveLockChoice::Break, FALSE, 0, 0, FALSE },
+        { "missing-holder", TRUE, "{\"code\":2019,\"data\":{\"DeviceIdAsString\":\"ABC\"}}", NULL,
+          SaveLockChoice::Break, FALSE, 0, 0, FALSE },
+    };
+    const char *default_body = remote_lock_body;
+    for ( unsigned index = 0; index < ARRAY_SIZE( cases ); index++ )
+    {
+        const lock_case &item = cases[index];
+        WCHAR temp[MAX_PATH];
+        char path[1024];
+        struct XGameSaveProvider provider = { 0 };
+        printf( "CASE lock %s\n", item.name );
+        resolve_enabled = true;
+        reject_lock = fail_release = fail_backup_copy = fail_conflict_promote = fail_upload_atom = FALSE;
+        fail_second = FALSE;
+        lock_conflict = TRUE;
+        lock_conflict_cleared = FALSE;
+        lock_release_on_break = item.release_on_break;
+        lock_requests = lock_normal_requests = lock_break_requests = lock_dialog_calls = 0;
+        lock_release_requests = lock_release_notified = 0;
+        lock_choice = item.choice;
+        remote_lock_body = item.body ? item.body : default_body;
+        remote_lock_body2 = item.body2;
+        remote_time = "2026-10-20T12:00:00Z";
+        listing_override = "{\"blobs\":[],\"pagingInfo\":{\"continuationToken\":null,\"totalItems\":0}}";
+        listing_case = metadata_case = 0;
+        server_metadata.clear();
+        server_time.clear();
+        server_atoms.clear();
+        save_puts = atom_puts = writes = requests = 0;
+        SetEnvironmentVariableA( "XODUS_SAVE_SYNC", NULL );
+        CHECK( "lock-temp-path", GetTempPathW( MAX_PATH, temp ) > 0 );
+        CHECK( "lock-temp-utf8", WideCharToMultiByte( CP_UTF8, 0, temp, -1, path, sizeof( path ), NULL, NULL ) > 0 );
+        snprintf( provider.root, sizeof( provider.root ), "%snexus-lock-%lu-%I64u-%u", path, GetCurrentProcessId(),
+                  GetTickCount64(), index );
+        provider.files = FALSE;
+        provider.cloud = TRUE;
+        provider.user = reinterpret_cast<XUserHandle>( 1 );
+        provider.transport = &closedTransport;
+        provider.quota = SAVE_QUOTA;
+        provider.lock_recovery = item.recovery;
+        strcpy( provider.base, "https://fixture.invalid" );
+        InitializeCriticalSection( &provider.cs );
+        create_directories( provider.root );
+        seed_local_only( &provider );
+        HRESULT hr = item.success ? start_cloud_provider( &provider, FALSE ) : cloud_sync( &provider );
+        CHECK( "lock-expected-outcome", item.success ? hr == S_OK : FAILED( hr ) );
+        CHECK( "lock-dialog-count", lock_dialog_calls == item.dialogs );
+        CHECK( "lock-no-unrequested-break", lock_break_requests == item.breaks );
+        CHECK( "lock-recheck-count",
+               lock_normal_requests == ( item.dialogs && item.choice == SaveLockChoice::Break ? 2u : 1u ) );
+        if ( item.success )
+        {
+            CHECK( "lock-break-uploaded", save_puts == 1 && atom_puts == 2 );
+            CHECK( "lock-break-released", !provider.locked );
+            CHECK( "lock-report-uploaded-release", lock_release_requests == 1 && lock_release_notified == 1 );
+            check_post_recovery_save( provider );
+        }
+        else
+        {
+            container_state state = { 0 };
+            CHECK( "lock-failure-keeps-dirty", load_state( &provider, "Save", &state ) == S_OK && state.dirty );
+            free_state( &state );
+        }
+        free( provider.auth );
+        DeleteCriticalSection( &provider.cs );
+    }
+    remote_lock_body = default_body;
+    remote_lock_body2 = NULL;
+    lock_conflict = FALSE;
+    lock_conflict_cleared = FALSE;
+    lock_release_on_break = FALSE;
+    lock_choice = SaveLockChoice::Cancel;
+    resolve_enabled = FALSE;
+    listing_override = NULL;
+    SetEnvironmentVariableA( "XODUS_SAVE_SYNC", NULL );
+}
+
 int main( void )
 {
     InitializeLogging();
@@ -588,6 +802,7 @@ int main( void )
     run_provider( TRUE );
     run_conflicts( FALSE );
     run_conflicts( TRUE );
+    run_lock_recovery();
     printf( "CHECKS %u FAILURES %u\n", checks, failures );
     return failures ? 1 : 0;
 }

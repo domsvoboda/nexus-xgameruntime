@@ -251,7 +251,17 @@ static HRESULT chunks_files( const WCHAR *root, xmlNodePtr chunk, struct chunk_s
         if ( strcmp( ( char * )node->name, "FileGroup" ) || ++snapshot->groups > CHUNKS_FILE_GROUPS_MAX ||
              !content_text( node, "Include", include, sizeof( include ) ) || !content_relative( include, TRUE ) )
             return HRESULT_FROM_WIN32( ERROR_INVALID_DATA );
-        if ( xmlHasProp( node, ( xmlChar * )"Exclude" ) || node->children ) return E_NOTIMPL;
+        if ( node->children ) return E_NOTIMPL;
+        if ( chunk_index == CHUNKS_MAX && content_registration_resource( node, include ) )
+        {
+            /* Registration is always inspected, including for selected monitors. */
+            HRESULT hr = content_visit_registration( root, node, [&]( const WCHAR *, const WCHAR *path, UINT64 bytes ) {
+                return chunks_record_file( snapshot, chunk_index, path, bytes );
+            } );
+            if ( FAILED( hr ) ) return hr;
+            continue;
+        }
+        if ( xmlHasProp( node, ( xmlChar * )"Exclude" ) ) return E_NOTIMPL;
         relative = location;
         if ( xmlHasProp( node, ( xmlChar * )"DestinationPath" ) )
         {
