@@ -711,7 +711,8 @@ static HRESULT xsts_authorize( XUserHandle user, const char *relyingParty, BOOL 
                                bool presence = false, const std::atomic<bool> *cancel = nullptr );
 static HRESULT xsts_authorize_privilege( XUserHandle user, const char *relyingParty, BOOL title, char **auth,
                                          XUserPrivilege privilege, BOOLEAN *granted, bool presence = false,
-                                         UINT64 *expires = nullptr, const std::atomic<bool> *cancel = nullptr );
+                                         UINT64 *expires = nullptr, const std::atomic<bool> *cancel = nullptr,
+                                         BYTE ( *verifiedPrivileges )[256] = nullptr );
 static HRESULT xuser_signed_request_cancellable( XUserHandle user, const char *method, const char *url,
                                                  const char *auth, const char *extraHeaders, const void *body,
                                                  DWORD bodySize, DWORD *status, BYTE **buffer, SIZE_T *bufferSize,
@@ -2005,10 +2006,21 @@ static void set_signed_in_user( struct XUser *user )
 {
     AcquireSRWLockExclusive( &signed_in_section );
     ( user )->AddRef();
-    if ( signed_in_user ) ( signed_in_user )->Release();
+    if ( signed_in_user )
+    {
+        signed_in_user->StopPrivilegeRefresh();
+        signed_in_user->Release();
+    }
     signed_in_user = user;
     nexus::user::offlineIdentityInUse = user->offline;
     ReleaseSRWLockExclusive( &signed_in_section );
+}
+
+void StopUserPrivilegeRefresh() noexcept
+{
+    AcquireSRWLockShared( &signed_in_section );
+    if ( signed_in_user ) signed_in_user->StopPrivilegeRefresh();
+    ReleaseSRWLockShared( &signed_in_section );
 }
 
 BOOL xuser_is_current_user( XUserHandle user )
@@ -2508,7 +2520,11 @@ HRESULT WINAPI XUserImpl::XUserGetAgeGroup( XUserHandle user, XUserAgeGroup *age
     return S_OK;
 }
 
-HRESULT XUser::CachePrivileges( const WCHAR *identity, UINT32 identitySize, const WCHAR *claims, UINT32 claimsSize )
+static constexpr ULONGLONG privilegeMaxAge = 60000;
+static constexpr ULONGLONG privilegeRefreshAge = privilegeMaxAge - 5000;
+
+static HRESULT parse_privileges( UINT64 xuid, const WCHAR *identity, UINT32 identitySize, const WCHAR *claims,
+                                 UINT32 claimsSize, BYTE ( &verified )[256] )
 {
     static constexpr XUserPrivilege known[] = { XUserPrivilege::CrossPlay,
                                                 XUserPrivilege::Clubs,
@@ -2525,7 +2541,6 @@ HRESULT XUser::CachePrivileges( const WCHAR *identity, UINT32 identitySize, cons
                                                 XUserPrivilege::Communications,
                                                 XUserPrivilege::Multiplayer,
                                                 XUserPrivilege::AddFriends };
-    BYTE verified[256]{};
     for ( auto privilege : known )
     {
         BOOLEAN granted = FALSE;
@@ -2533,12 +2548,132 @@ HRESULT XUser::CachePrivileges( const WCHAR *identity, UINT32 identitySize, cons
         if ( FAILED( hr ) ) return hr;
         verified[static_cast<UINT32>( privilege )] = granted;
     }
+    return S_OK;
+}
+
+/* Requires privilegeLock exclusively. A later direct verification supersedes
+ * a queued or in-flight speculative response, even if the direct request fails. */
+static void advance_privilege_revision( XUser &user ) noexcept
+{
+    ++user.privilegeRevision;
+    user.privilegeRefreshCancelled = true;
+    WakeAllConditionVariable( &user.privilegeRefreshWake );
+}
+
+static void publish_privileges( XUser &user, const BYTE ( &verified )[256] ) noexcept
+{
+    memcpy( user.grantedPrivileges, verified, sizeof( verified ) );
+    user.privilegesCheckedAt = GetTickCount64();
+    user.privilegesKnown = TRUE;
+    user.privilegeRefreshAttempted = false;
+    advance_privilege_revision( user );
+}
+
+HRESULT XUser::CachePrivileges( const WCHAR *identity, UINT32 identitySize, const WCHAR *claims, UINT32 claimsSize )
+{
+    BYTE verified[256]{};
+    HRESULT hr = parse_privileges( xuid, identity, identitySize, claims, claimsSize, verified );
+    if ( FAILED( hr ) ) return hr;
     AcquireSRWLockExclusive( &privilegeLock );
-    memcpy( grantedPrivileges, verified, sizeof( verified ) );
-    privilegesCheckedAt = GetTickCount64();
-    privilegesKnown = TRUE;
+    publish_privileges( *this, verified );
     ReleaseSRWLockExclusive( &privilegeLock );
     return S_OK;
+}
+
+struct PrivilegeRefresh
+{
+    XUser *user;
+    HMODULE module;
+    ULONGLONG revision;
+};
+
+static DWORD WINAPI run_privilege_refresh( void *context )
+{
+    std::unique_ptr<PrivilegeRefresh> work( static_cast<PrivilegeRefresh *>( context ) );
+    auto &user = *work->user;
+    bool refresh = false;
+    AcquireSRWLockExclusive( &user.privilegeLock );
+    while ( !user.privilegeRefreshCancelled && !user.cancelled && user.privilegeRevision == work->revision )
+    {
+        const auto age = GetTickCount64() - user.privilegesCheckedAt;
+        if ( age >= privilegeMaxAge ) break;
+        if ( age >= privilegeRefreshAge ) { refresh = true; break; }
+        if ( !SleepConditionVariableSRW( &user.privilegeRefreshWake, &user.privilegeLock,
+                                         static_cast<DWORD>( privilegeRefreshAge - age ), 0 ) &&
+             GetLastError() != ERROR_TIMEOUT ) break;
+    }
+    ReleaseSRWLockExclusive( &user.privilegeLock );
+
+    HRESULT hr = E_ABORT;
+    BYTE verified[256]{};
+    if ( refresh )
+    {
+        /* Any valid privilege decodes the same full, identity-checked claim. */
+        BOOLEAN granted = FALSE;
+        char *authorization = nullptr;
+        hr = xsts_authorize_privilege( &user, "http://xboxlive.com", TRUE, &authorization, XUserPrivilege::Multiplayer,
+                                       &granted, false, nullptr, &user.privilegeRefreshCancelled, &verified );
+        free( authorization );
+    }
+
+    AcquireSRWLockExclusive( &user.privilegeLock );
+    if ( SUCCEEDED( hr ) && !user.privilegeRefreshCancelled && !user.cancelled && user.privilegeRevision == work->revision )
+        publish_privileges( user, verified );
+    user.privilegeRefreshPending = false;
+    WakeAllConditionVariable( &user.privilegeRefreshWake );
+    ReleaseSRWLockExclusive( &user.privilegeLock );
+
+    const auto module = work->module;
+    work.reset();
+    user.Release();
+    FreeLibraryAndExitThread( module, 0 );
+}
+
+void XUser::SchedulePrivilegeRefresh() noexcept
+{
+    if ( offline || cancelled || !xuser_is_current_user( this ) ) return;
+    AcquireSRWLockExclusive( &privilegeLock );
+    if ( privilegeRefreshPending || privilegeRefreshAttempted || privilegeRefreshStopped || cancelled ||
+         !privilegesKnown || GetTickCount64() - privilegesCheckedAt >= privilegeMaxAge )
+    {
+        ReleaseSRWLockExclusive( &privilegeLock );
+        return;
+    }
+    privilegeRefreshPending = privilegeRefreshAttempted = true;
+    privilegeRefreshCancelled = false;
+    const auto revision = privilegeRevision;
+    ReleaseSRWLockExclusive( &privilegeLock );
+
+    HMODULE module = nullptr;
+    if ( GetModuleHandleExW( GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+                             reinterpret_cast<LPCWSTR>( &run_privilege_refresh ), &module ) )
+    {
+        auto work = new ( std::nothrow ) PrivilegeRefresh{ this, module, revision };
+        if ( work )
+        {
+            AddRef();
+            if ( auto thread = CreateThread( nullptr, 0, run_privilege_refresh, work, 0, nullptr ) )
+            {
+                CloseHandle( thread );
+                return;
+            }
+            Release();
+            delete work;
+        }
+        FreeLibrary( module );
+    }
+    AcquireSRWLockExclusive( &privilegeLock );
+    privilegeRefreshPending = false;
+    WakeAllConditionVariable( &privilegeRefreshWake );
+    ReleaseSRWLockExclusive( &privilegeLock );
+}
+
+void XUser::StopPrivilegeRefresh() noexcept
+{
+    AcquireSRWLockExclusive( &privilegeLock );
+    privilegeRefreshStopped = true;
+    advance_privilege_revision( *this );
+    ReleaseSRWLockExclusive( &privilegeLock );
 }
 
 HRESULT XUser::CheckPrivilege( XUserPrivilege privilege, BOOLEAN *granted, XUserPrivilegeDenyReason *reason )
@@ -2549,16 +2684,35 @@ HRESULT XUser::CheckPrivilege( XUserPrivilege privilege, BOOLEAN *granted, XUser
     if ( !privilege_valid( privilege ) ) return E_INVALIDARG;
     HRESULT hr = user_wait_init( this );
     if ( FAILED( hr ) ) return hr;
+    const auto index = static_cast<UINT32>( privilege );
+    const auto cacheIsFresh = [&] { return privilegesKnown && GetTickCount64() - privilegesCheckedAt < privilegeMaxAge; };
     AcquireSRWLockShared( &privilegeLock );
-    bool cached = privilegesKnown && GetTickCount64() - privilegesCheckedAt < 60000;
-    if ( cached ) *granted = grantedPrivileges[static_cast<UINT32>( privilege )];
+    bool cached = cacheIsFresh();
+    bool arm = !privilegeRefreshPending && !privilegeRefreshAttempted && !privilegeRefreshStopped;
+    if ( cached ) *granted = grantedPrivileges[index];
     ReleaseSRWLockShared( &privilegeLock );
+    if ( !cached )
+    {
+        AcquireSRWLockExclusive( &privilegeLock );
+        cached = cacheIsFresh();
+        if ( cached ) *granted = grantedPrivileges[index];
+        else advance_privilege_revision( *this );
+        arm = !privilegeRefreshPending && !privilegeRefreshAttempted && !privilegeRefreshStopped;
+        ReleaseSRWLockExclusive( &privilegeLock );
+    }
     if ( !cached )
     {
         char *authorization = nullptr;
         hr = xsts_authorize_privilege( this, "http://xboxlive.com", TRUE, &authorization, privilege, granted );
         free( authorization );
         if ( FAILED( hr ) ) return hr;
+        arm = true;
+    }
+    if ( arm )
+    {
+        const DWORD lastError = GetLastError();
+        SchedulePrivilegeRefresh();
+        SetLastError( lastError );
     }
     if ( reason && *granted ) *reason = XUserPrivilegeDenyReason::None;
     return S_OK;
@@ -2584,6 +2738,9 @@ static HRESULT user_verify_privilege( XUser *iface, XUserPrivilege privilege )
     HRESULT hr;
     if ( FAILED( hr = user_wait_init( user ) ) ) return hr;
     if ( !user->xuid || !user->userToken || !user->deviceToken || !user->proofKey ) return E_GAMEUSER_NO_AUTH_USER;
+    AcquireSRWLockExclusive( &user->privilegeLock );
+    advance_privilege_revision( *user );
+    ReleaseSRWLockExclusive( &user->privilegeLock );
     hr = xsts_authorize_privilege( user, "http://xboxlive.com", TRUE, &auth, privilege, &granted );
     free( auth );
     if ( SUCCEEDED( hr ) && !granted ) hr = E_GAMEUSER_FAILED_TO_RESOLVE;
@@ -3595,7 +3752,7 @@ static HRESULT xsts_authorize( XUserHandle user, const char *relyingParty, BOOL 
 
 static HRESULT xsts_authorize_privilege( XUserHandle user, const char *relyingParty, BOOL title, char **auth,
                                          XUserPrivilege privilege, BOOLEAN *granted, bool presence, UINT64 *expires,
-                                         const std::atomic<bool> *cancel )
+                                         const std::atomic<bool> *cancel, BYTE ( *verifiedPrivileges )[256] )
 {
     static const char url[] = "https://xsts.auth.xboxlive.com/xsts/authorize";
     IJsonObject *object = NULL, *claims = NULL, *identity = NULL;
@@ -3685,7 +3842,9 @@ static HRESULT xsts_authorize_privilege( XUserHandle user, const char *relyingPa
         prv_text = WindowsGetStringRawBuffer( prv, &prv_len );
         if ( FAILED( hr = privilege_claim( xid_text, xid_len, user->xuid, prv_text, prv_len, privilege, granted ) ) )
             goto cleanup;
-        if ( FAILED( hr = user->CachePrivileges( xid_text, xid_len, prv_text, prv_len ) ) ) goto cleanup;
+        hr = verifiedPrivileges ? parse_privileges( user->xuid, xid_text, xid_len, prv_text, prv_len, *verifiedPrivileges )
+                                : user->CachePrivileges( xid_text, xid_len, prv_text, prv_len );
+        if ( FAILED( hr ) ) goto cleanup;
     }
     if ( !( tokenA = hstring_to_utf8( token ) ) || !( uhsA = hstring_to_utf8( uhs ) ) )
     {

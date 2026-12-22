@@ -88,6 +88,7 @@ public:
     HANDLE httpContinue = CreateEventW( nullptr, TRUE, FALSE, nullptr );
     bool blockBackend = false, cooperativeBackend = false;
     bool blockAuthorization = false, refuseAuthorization = false;
+    unsigned holdAuthorizationReplyOnCall = 0;
     DWORD authorizationThread = 0;
     HANDLE authorizationEntered = CreateEventW( nullptr, TRUE, FALSE, nullptr );
     HANDLE authorizationContinue = CreateEventW( nullptr, TRUE, FALSE, nullptr );
@@ -211,7 +212,7 @@ public:
     HRESULT HttpRaw( const WCHAR *method, const WCHAR *url, const WCHAR *, const void *body, DWORD size, DWORD *status,
                      BYTE **output, SIZE_T *length ) override
     {
-        ++rawCalls;
+        const auto call = ++rawCalls;
         *output = nullptr;
         *length = 0;
         *status = 0;
@@ -239,6 +240,12 @@ public:
         std::string response = R"({"Token":"synthetic-xsts","DisplayClaims":{"xui":[{"xid":")" + claimXid +
                                R"(","uhs":"synthetic-user-hash","prv":")" + privilegeText + R"("}]}})";
         if ( !notAfter.empty() ) response.insert( 1, "\"NotAfter\":\"" + notAfter + "\"," );
+        if ( call == holdAuthorizationReplyOnCall )
+        {
+            authorizationThread = GetCurrentThreadId();
+            SetEvent( authorizationEntered );
+            if ( WaitForSingleObject( authorizationContinue, 5000 ) != WAIT_OBJECT_0 ) return E_ABORT;
+        }
         return Reply( response, output, length );
     }
 };
@@ -789,6 +796,192 @@ TEST( NexusAuthentication, WrongIdentityOrServerDenialNeverGrantsAPrivilege )
         EXPECT_FALSE( user->privilegesKnown );
     }
 }
+
+namespace
+{
+bool wait_privilege_refresh( XUser &user )
+{
+    const auto deadline = GetTickCount64() + 3000;
+    AcquireSRWLockExclusive( &user.privilegeLock );
+    while ( user.privilegeRefreshPending )
+    {
+        const auto now = GetTickCount64();
+        if ( now >= deadline ||
+             !SleepConditionVariableSRW( &user.privilegeRefreshWake, &user.privilegeLock,
+                                         static_cast<DWORD>( deadline - now ), 0 ) ) break;
+    }
+    const bool finished = !user.privilegeRefreshPending;
+    ReleaseSRWLockExclusive( &user.privilegeLock );
+    return finished;
+}
+
+/* Move only the cache clock, then wake the real worker. No minute-long sleeps
+ * and no production test knobs. The 60s cutoff itself is never overridden. */
+void advance_privilege_cache_age( XUser &user, ULONGLONG age )
+{
+    AcquireSRWLockExclusive( &user.privilegeLock );
+    user.privilegesCheckedAt = GetTickCount64() - age;
+    WakeAllConditionVariable( &user.privilegeRefreshWake );
+    ReleaseSRWLockExclusive( &user.privilegeLock );
+}
+
+struct CheckedPrivilege
+{
+    HRESULT hr;
+    BOOLEAN granted;
+    XUserPrivilegeDenyReason reason;
+};
+
+CheckedPrivilege check_multiplayer( XUser &user )
+{
+    CheckedPrivilege result{ E_FAIL, TRUE, XUserPrivilegeDenyReason::None };
+    result.hr = user.CheckPrivilege( XUserPrivilege::Multiplayer, &result.granted, &result.reason );
+    return result;
+}
+
+class NexusPrivilegeRefresh : public testing::Test
+{
+protected:
+    Apartment apartment;
+    SyntheticTransport transport, nextTransport;
+    User user, next;
+
+    void SignIn( SyntheticTransport &source, User &handle )
+    {
+        XUserImpl api( source );
+        IXThreadingImpl *threads = nullptr;
+        ASSERT_EQ( QueryApiImpl( CLSID_XThreadingImpl, __uuidof( IXThreadingImpl ), reinterpret_cast<void **>( &threads ) ), S_OK );
+        XAsyncBlock async{};
+        const auto start = api.XUserAddAsync( XUserAddOptions::AddDefaultUserSilently, &async );
+        const auto status = SUCCEEDED( start ) ? threads->XAsyncGetStatus( &async, TRUE ) : start;
+        threads->Release();
+        ASSERT_EQ( status, S_OK );
+        XUserHandle raw = nullptr;
+        ASSERT_EQ( api.XUserAddResult( &async, &raw ), S_OK );
+        handle.reset( raw );
+        ASSERT_NE( handle, nullptr );
+        ASSERT_TRUE( xuser_is_current_user( raw ) );
+        ASSERT_EQ( WaitForUserSignInWorkers( 5000 ), S_OK );
+    }
+
+    void SetUp() override { SignIn( transport, user ); }
+
+    void TearDown() override
+    {
+        SetEvent( transport.authorizationContinue );
+        SetEvent( nextTransport.authorizationContinue );
+        for ( auto *handle : { user.get(), next.get() } )
+        {
+            if ( !handle ) continue;
+            handle->StopPrivilegeRefresh();
+            EXPECT_TRUE( wait_privilege_refresh( *handle ) );
+        }
+    }
+};
+}
+
+TEST_F( NexusPrivilegeRefresh, SlowSameRequestDoesNotBlockFreshChecksAndPublishesRevocation )
+{
+    const auto cold = check_multiplayer( *user );
+    ASSERT_EQ( cold.hr, S_OK );
+    ASSERT_TRUE( cold.granted );
+    EXPECT_EQ( cold.reason, XUserPrivilegeDenyReason::None );
+    ASSERT_EQ( transport.rawCalls, 1u );
+    transport.holdAuthorizationReplyOnCall = 2;
+    transport.privilegeText = "209";
+    advance_privilege_cache_age( *user, 55000 );
+    ASSERT_EQ( WaitForSingleObject( transport.authorizationEntered, 3000 ), WAIT_OBJECT_0 );
+    EXPECT_NE( transport.authorizationThread, GetCurrentThreadId() );
+
+    auto warm = std::async( std::launch::async, [&] { return check_multiplayer( *user ); } );
+    const auto ready = warm.wait_for( std::chrono::seconds( 1 ) );
+    if ( ready != std::future_status::ready ) SetEvent( transport.authorizationContinue );
+    EXPECT_EQ( ready, std::future_status::ready );
+    const auto cached = warm.get();
+    EXPECT_EQ( cached.hr, S_OK );
+    EXPECT_TRUE( cached.granted );
+    EXPECT_EQ( transport.rawCalls, 2u );
+    SetEvent( transport.authorizationContinue );
+    ASSERT_TRUE( wait_privilege_refresh( *user ) );
+    ASSERT_EQ( transport.signedBodies.size(), 2u );
+    EXPECT_EQ( transport.signedBodies[0], transport.signedBodies[1] );
+    const auto refreshed = check_multiplayer( *user );
+    EXPECT_EQ( refreshed.hr, S_OK );
+    EXPECT_FALSE( refreshed.granted );
+    EXPECT_EQ( refreshed.reason, XUserPrivilegeDenyReason::Unknown );
+    EXPECT_EQ( transport.rawCalls, 2u );
+}
+
+TEST_F( NexusPrivilegeRefresh, FailedRefreshDoesNotRenewOrRetryFreshSnapshotAndExpiredCallPreservesError )
+{
+    ASSERT_TRUE( check_multiplayer( *user ).granted );
+    transport.xstsStatus = 403;
+    advance_privilege_cache_age( *user, 55000 );
+    ASSERT_TRUE( wait_privilege_refresh( *user ) );
+    ASSERT_EQ( transport.rawCalls, 2u );
+    for ( unsigned i = 0; i < 10; ++i )
+    {
+        const auto cached = check_multiplayer( *user );
+        EXPECT_EQ( cached.hr, S_OK );
+        EXPECT_TRUE( cached.granted );
+    }
+    EXPECT_EQ( transport.rawCalls, 2u );
+    advance_privilege_cache_age( *user, 60000 );
+    const auto expired = check_multiplayer( *user );
+    EXPECT_EQ( expired.hr, E_FAIL );
+    EXPECT_FALSE( expired.granted );
+    EXPECT_EQ( expired.reason, XUserPrivilegeDenyReason::Unknown );
+    EXPECT_EQ( transport.rawCalls, 3u );
+}
+
+TEST_F( NexusPrivilegeRefresh, ExpiredCallDoesNotWaitForOrPublishSupersededGrant )
+{
+    ASSERT_TRUE( check_multiplayer( *user ).granted );
+    transport.holdAuthorizationReplyOnCall = 2;
+    advance_privilege_cache_age( *user, 55000 );
+    ASSERT_EQ( WaitForSingleObject( transport.authorizationEntered, 3000 ), WAIT_OBJECT_0 );
+    transport.privilegeText = "209";
+    advance_privilege_cache_age( *user, 60000 );
+    auto fallback = std::async( std::launch::async, [&] { return check_multiplayer( *user ); } );
+    const auto ready = fallback.wait_for( std::chrono::seconds( 1 ) );
+    if ( ready != std::future_status::ready ) SetEvent( transport.authorizationContinue );
+    EXPECT_EQ( ready, std::future_status::ready );
+    const auto current = fallback.get();
+    EXPECT_EQ( current.hr, S_OK );
+    EXPECT_FALSE( current.granted );
+    EXPECT_EQ( current.reason, XUserPrivilegeDenyReason::Unknown );
+    SetEvent( transport.authorizationContinue );
+    ASSERT_TRUE( wait_privilege_refresh( *user ) );
+    EXPECT_FALSE( check_multiplayer( *user ).granted );
+    EXPECT_EQ( transport.rawCalls, 3u );
+}
+
+TEST_F( NexusPrivilegeRefresh, ReplacementStopsInflightWorkAndShutdownStopsQueuedWork )
+{
+    ASSERT_TRUE( check_multiplayer( *user ).granted );
+    transport.holdAuthorizationReplyOnCall = 2;
+    transport.xstsStatus = 503;
+    advance_privilege_cache_age( *user, 55000 );
+    ASSERT_EQ( WaitForSingleObject( transport.authorizationEntered, 3000 ), WAIT_OBJECT_0 );
+
+    nextTransport.xid = nextTransport.claimXid = "2234567890123456";
+    nextTransport.privilegeText = "209";
+    ASSERT_NO_FATAL_FAILURE( SignIn( nextTransport, next ) );
+    EXPECT_FALSE( xuser_is_current_user( user.get() ) );
+    SetEvent( transport.authorizationContinue );
+    ASSERT_TRUE( wait_privilege_refresh( *user ) );
+    EXPECT_EQ( transport.rawCalls, 2u ); // Replacement forbids the normal retry of the held 503.
+    EXPECT_TRUE( check_multiplayer( *user ).granted ); // Existing fresh handle semantics unchanged.
+    const auto other = check_multiplayer( *next );
+    EXPECT_EQ( other.hr, S_OK );
+    EXPECT_FALSE( other.granted );
+    ASSERT_EQ( nextTransport.rawCalls, 1u );
+    StopUserPrivilegeRefresh();
+    advance_privilege_cache_age( *next, 55000 );
+    ASSERT_TRUE( wait_privilege_refresh( *next ) );
+    EXPECT_EQ( nextTransport.rawCalls, 1u );
+}
+
 TEST( NexusAuthentication, StoreUserRequiresActualMatchingMsaMetadata )
 {
     Apartment apartment;
