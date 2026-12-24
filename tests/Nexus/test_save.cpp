@@ -220,3 +220,125 @@ TEST_F( SaveFixture, ReadsTheExistingDecimalUserNamespaceAndLegacyIndexFormat )
     ASSERT_EQ( blob->info.size, 4u );
     EXPECT_EQ( memcmp( blob->data, "past", 4 ), 0 );
 }
+
+TEST_F( SaveFixture, AsyncSubmitSurvivesImmediateCloseOfUpdateAndContainer )
+{
+    XGameSaveUpdateHandle update = nullptr;
+    ASSERT_EQ( save->XGameSaveCreateUpdate( container, "Async closed update", &update ), S_OK );
+    std::vector<BYTE> primary( 4096 );
+    for ( size_t i = 0; i < primary.size(); ++i ) primary[i] = static_cast<BYTE>( ( i * 31 + 7 ) & 0xFF );
+    BYTE secondary[] = { 0xDE, 0xAD, 0xBE, 0xEF, 0x42, 0x19, 0x80, 0x01 };
+    ASSERT_EQ( save->XGameSaveSubmitBlobWrite( update, "primary.dat", primary.data(), primary.size() ), S_OK );
+    ASSERT_EQ( save->XGameSaveSubmitBlobWrite( update, "secondary.dat", secondary, sizeof( secondary ) ), S_OK );
+
+    XAsyncBlock async{};
+    async.queue = queue;
+    ASSERT_EQ( save->XGameSaveSubmitUpdateAsync( update, &async ), S_OK );
+
+    // Close both handles before the manual work port executes submit_update().
+    save->XGameSaveCloseUpdate( update );
+    update = nullptr;
+    save->XGameSaveCloseContainer( container );
+    container = nullptr;
+    EXPECT_EQ( threading->XAsyncGetStatus( &async, FALSE ), E_PENDING );
+
+    // Churn heap allocations of matching sizes so any dangling handle, name,
+    // or payload pointers are clobbered before DoWork runs.
+    {
+        const size_t sizes[] = { 16, 32, 48, 64, 256, 4096 };
+        std::vector<std::vector<BYTE>> poison;
+        for ( size_t sz : sizes )
+            for ( int rep = 0; rep < 8; ++rep ) poison.emplace_back( sz, static_cast<BYTE>( 0xA5 ) );
+    }
+
+    ASSERT_TRUE( threading->XTaskQueueDispatch( queue, XTaskQueuePort::Work, 5000 ) );
+    ASSERT_EQ( threading->XAsyncGetStatus( &async, TRUE ), S_OK );
+    ASSERT_EQ( save->XGameSaveSubmitUpdateResult( &async ), S_OK );
+
+    // Reopen the container and verify both blobs were written uncorrupted.
+    ASSERT_EQ( save->XGameSaveCreateContainer( provider, "Save", &container ), S_OK );
+    const char *names[] = { "primary.dat", "secondary.dat" };
+    std::vector<BYTE> buffer( 8192 );
+    UINT32 count = 2;
+    ASSERT_EQ( save->XGameSaveReadBlobData( container, names, &count, buffer.size(),
+                                            reinterpret_cast<XGameSaveBlob *>( buffer.data() ) ),
+               S_OK );
+    ASSERT_EQ( count, 2u );
+    auto blobs = reinterpret_cast<XGameSaveBlob *>( buffer.data() );
+    EXPECT_STREQ( blobs[0].info.name, "primary.dat" );
+    ASSERT_EQ( blobs[0].info.size, primary.size() );
+    EXPECT_EQ( memcmp( blobs[0].data, primary.data(), primary.size() ), 0 );
+    EXPECT_STREQ( blobs[1].info.name, "secondary.dat" );
+    ASSERT_EQ( blobs[1].info.size, sizeof( secondary ) );
+    EXPECT_EQ( memcmp( blobs[1].data, secondary, sizeof( secondary ) ), 0 );
+}
+
+TEST_F( SaveFixture, AsyncReadSurvivesImmediateCloseOfContainer )
+{
+    Seed();
+    const char *names[] = { "state.dat" };
+    XAsyncBlock async{};
+    async.queue = queue;
+    ASSERT_EQ( save->XGameSaveReadBlobDataAsync( container, names, 1, &async ), S_OK );
+
+    // Close the container before the manual work port executes prepare_read().
+    save->XGameSaveCloseContainer( container );
+    container = nullptr;
+    EXPECT_EQ( threading->XAsyncGetStatus( &async, FALSE ), E_PENDING );
+
+    // Churn heap allocations so any dangling container/name pointers are
+    // clobbered before DoWork runs.
+    {
+        const size_t sizes[] = { 16, 32, 48, 64 };
+        std::vector<std::vector<BYTE>> poison;
+        for ( size_t sz : sizes )
+            for ( int rep = 0; rep < 8; ++rep ) poison.emplace_back( sz, static_cast<BYTE>( 0xA5 ) );
+    }
+
+    ASSERT_TRUE( threading->XTaskQueueDispatch( queue, XTaskQueuePort::Work, 5000 ) );
+    ASSERT_EQ( threading->XAsyncGetStatus( &async, TRUE ), S_OK );
+
+    std::vector<BYTE> buffer( 512 );
+    UINT32 count = 99;
+    ASSERT_EQ( save->XGameSaveReadBlobDataResult( &async, buffer.size(),
+                                                  reinterpret_cast<XGameSaveBlob *>( buffer.data() ), &count ),
+               S_OK );
+    ASSERT_EQ( count, 1u );
+    auto blob = reinterpret_cast<XGameSaveBlob *>( buffer.data() );
+    EXPECT_STREQ( blob->info.name, "state.dat" );
+    ASSERT_EQ( blob->info.size, 5u );
+    const BYTE expected[] = { 1, 2, 3, 4, 5 };
+    EXPECT_EQ( memcmp( blob->data, expected, sizeof( expected ) ), 0 );
+}
+
+TEST_F( SaveFixture, BlobWriteWhileAsyncSubmitInFlightReturnsPending )
+{
+    XGameSaveUpdateHandle update = nullptr;
+    ASSERT_EQ( save->XGameSaveCreateUpdate( container, "In-flight update", &update ), S_OK );
+    BYTE initial[] = { 10, 20, 30, 40 };
+    ASSERT_EQ( save->XGameSaveSubmitBlobWrite( update, "first.dat", initial, sizeof( initial ) ), S_OK );
+
+    XAsyncBlock async{};
+    async.queue = queue;
+    ASSERT_EQ( save->XGameSaveSubmitUpdateAsync( update, &async ), S_OK );
+    ASSERT_EQ( threading->XAsyncGetStatus( &async, FALSE ), E_PENDING );
+
+    BYTE late[] = { 99, 98, 97 };
+    EXPECT_EQ( save->XGameSaveSubmitBlobWrite( update, "second.dat", late, sizeof( late ) ), E_PENDING );
+
+    ASSERT_TRUE( threading->XTaskQueueDispatch( queue, XTaskQueuePort::Work, 5000 ) );
+    ASSERT_EQ( threading->XAsyncGetStatus( &async, TRUE ), S_OK );
+    ASSERT_EQ( save->XGameSaveSubmitUpdateResult( &async ), S_OK );
+    save->XGameSaveCloseUpdate( update );
+
+    std::vector<BYTE> buffer( 512 );
+    UINT32 count = 0;
+    ASSERT_EQ( save->XGameSaveReadBlobData( container, nullptr, &count, buffer.size(),
+                                            reinterpret_cast<XGameSaveBlob *>( buffer.data() ) ),
+               S_OK );
+    ASSERT_EQ( count, 1u );
+    auto blob = reinterpret_cast<XGameSaveBlob *>( buffer.data() );
+    EXPECT_STREQ( blob->info.name, "first.dat" );
+    ASSERT_EQ( blob->info.size, sizeof( initial ) );
+    EXPECT_EQ( memcmp( blob->data, initial, sizeof( initial ) ), 0 );
+}

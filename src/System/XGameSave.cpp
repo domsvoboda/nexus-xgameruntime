@@ -149,6 +149,7 @@ struct XGameSaveProvider
     UINT64 xuid;
     DWORD init_thread;
     WCHAR canonical_root[4096];
+    volatile LONG refs;
 };
 
 static SaveConflictChoice show_save_conflict( const NexusCloudInfo &details );
@@ -220,6 +221,7 @@ struct XGameSaveContainer
 {
     struct XGameSaveProvider *provider;
     char *name;
+    volatile LONG refs;
 };
 
 struct update_op
@@ -237,6 +239,8 @@ struct XGameSaveUpdate
     UINT32 count;
     UINT32 capacity;
     struct update_op *ops;
+    volatile LONG in_flight;
+    volatile LONG refs;
 };
 
 static char *hex_encode( const char *str )
@@ -2256,6 +2260,7 @@ static XGameSaveProvider *save_provider_alloc( XUserHandle user, UINT64 xuid, co
     if ( !( provider =
                 static_cast<std::remove_reference_t<decltype( provider )>>( calloc( 1, sizeof( *provider ) ) ) ) )
         return NULL;
+    provider->refs = 1;
     provider->transport = transport;
     provider->user = user; /* Ownership of this duplicate transfers here. */
     provider->quota = SAVE_QUOTA;
@@ -2558,6 +2563,80 @@ static void destroy_provider( struct XGameSaveProvider *provider )
     free( provider );
 }
 
+static void ref_retain( volatile LONG *refs )
+{
+    for ( ;; )
+    {
+        LONG current = InterlockedCompareExchange( refs, 0, 0 );
+        if ( current <= 0 || current == static_cast<LONG>( MAXLONG ) ) return;
+        if ( InterlockedCompareExchange( refs, current + 1, current ) == current ) return;
+    }
+}
+
+static BOOL ref_release( volatile LONG *refs )
+{
+    for ( ;; )
+    {
+        LONG current = InterlockedCompareExchange( refs, 0, 0 );
+        if ( current <= 0 ) return FALSE;
+        if ( InterlockedCompareExchange( refs, current - 1, current ) == current ) return current == 1;
+    }
+}
+
+static void provider_retain( struct XGameSaveProvider *provider )
+{
+    if ( provider ) ref_retain( &provider->refs );
+}
+
+static void provider_release( struct XGameSaveProvider *provider )
+{
+    if ( provider && ref_release( &provider->refs ) ) destroy_provider( provider );
+}
+
+static void destroy_container( struct XGameSaveContainer *container )
+{
+    if ( !container ) return;
+    struct XGameSaveProvider *provider = container->provider;
+    free( container->name );
+    free( container );
+    provider_release( provider );
+}
+
+static void container_retain( struct XGameSaveContainer *container )
+{
+    if ( container ) ref_retain( &container->refs );
+}
+
+static void container_release( struct XGameSaveContainer *container )
+{
+    if ( container && ref_release( &container->refs ) ) destroy_container( container );
+}
+
+static void destroy_update( struct XGameSaveUpdate *update )
+{
+    if ( !update ) return;
+    struct XGameSaveContainer *container = update->container;
+    for ( UINT32 i = 0; i < update->count; i++ )
+    {
+        free( update->ops[i].name );
+        free( update->ops[i].data );
+    }
+    free( update->ops );
+    free( update->display );
+    free( update );
+    container_release( container );
+}
+
+static void update_retain( struct XGameSaveUpdate *update )
+{
+    if ( update ) ref_retain( &update->refs );
+}
+
+static void update_release( struct XGameSaveUpdate *update )
+{
+    if ( update && ref_release( &update->refs ) ) destroy_update( update );
+}
+
 /* Logical close: decrement the open count, never join, flush, take the remote
  * gate or perform HTTP. The session, its user reference and its worker stay
  * alive until explicit runtime shutdown or the process exits. Callers must
@@ -2568,7 +2647,10 @@ static void close_provider( struct XGameSaveProvider *provider )
     if ( !provider ) return;
     if ( !provider->managed )
     {
-        destroy_provider( provider );
+        if ( InterlockedCompareExchange( &provider->refs, 0, 0 ) > 0 )
+            provider_release( provider );
+        else
+            destroy_provider( provider );
         return;
     }
     AcquireSRWLockExclusive( &save_sessions_lock );
@@ -2596,7 +2678,8 @@ static HRESULT drain_game_save_sessions( void )
         return E_PENDING;
     }
     for ( provider = save_sessions; provider; provider = provider->next )
-        if ( provider->initializing || provider->logical_refs )
+        if ( provider->initializing || provider->logical_refs ||
+             InterlockedCompareExchange( &provider->refs, 0, 0 ) > 1 )
         {
             ReleaseSRWLockExclusive( &save_sessions_lock );
             return E_PENDING;
@@ -2616,7 +2699,7 @@ static HRESULT drain_game_save_sessions( void )
     for ( provider = list; provider; provider = next )
     {
         next = provider->next;
-        destroy_provider( provider );
+        provider_release( provider );
     }
 
     AcquireSRWLockExclusive( &save_sessions_lock );
@@ -2882,6 +2965,7 @@ static void free_read_request( struct read_request *req )
         free( req->names[i] );
     free( req->names );
     free( req->prepared );
+    container_release( req->container );
     free( req );
 }
 
@@ -2891,13 +2975,14 @@ static struct read_request *create_read_request( struct XGameSaveContainer *cont
     struct read_request *req = static_cast<std::remove_reference_t<decltype( req )>>( calloc( 1, sizeof( *req ) ) );
     if ( !req ) return NULL;
     req->container = container;
+    container_retain( container );
     req->count = count;
     if ( names && count )
     {
         if ( !( req->names = static_cast<std::remove_reference_t<decltype( req->names )>>(
                     calloc( count, sizeof( char * ) ) ) ) )
         {
-            free( req );
+            free_read_request( req );
             return NULL;
         }
         for ( UINT32 i = 0; i < count; i++ )
@@ -3044,7 +3129,20 @@ static void ReleaseSaveAsync( save_async *context )
 {
     if ( context->result ) close_provider( context->result );
     if ( context->user ) x_user_impl->XUserCloseHandle( context->user );
+    if ( context->update )
+    {
+        struct XGameSaveUpdate *update = context->update;
+        context->update = NULL;
+        InterlockedExchange( &update->in_flight, 0 );
+        update_release( update );
+    }
     free_read_request( context->read );
+    if ( context->provider )
+    {
+        struct XGameSaveProvider *provider = context->provider;
+        context->provider = NULL;
+        provider_release( provider );
+    }
     free( context->text );
     free( context );
 }
@@ -3094,18 +3192,39 @@ static HRESULT WINAPI save_async_provider( XAsyncOp op, const XAsyncProviderData
             EnterCriticalSection( &ctx->provider->cs );
             ctx->quota = remaining_quota( ctx->provider );
             LeaveCriticalSection( &ctx->provider->cs );
+            {
+                struct XGameSaveProvider *provider = ctx->provider;
+                ctx->provider = NULL;
+                provider_release( provider );
+            }
             hr = S_OK;
             size = sizeof( INT64 );
             break;
         case ASYNC_DELETE:
             hr = delete_container( ctx->provider, ctx->text );
+            {
+                struct XGameSaveProvider *provider = ctx->provider;
+                ctx->provider = NULL;
+                provider_release( provider );
+            }
             break;
         case ASYNC_READ:
             hr = prepare_read( ctx->read );
             size = std::max<SIZE_T>( ctx->read->preparedSize, 1 );
+            {
+                struct XGameSaveContainer *container = ctx->read->container;
+                ctx->read->container = NULL;
+                container_release( container );
+            }
             break;
         case ASYNC_SUBMIT:
             hr = submit_update( ctx->update );
+            {
+                struct XGameSaveUpdate *update = ctx->update;
+                ctx->update = NULL;
+                InterlockedExchange( &update->in_flight, 0 );
+                update_release( update );
+            }
             break;
         }
         ( xthreading )->XAsyncComplete( data->async, hr, SUCCEEDED( hr ) ? size : 0 );
@@ -3233,11 +3352,12 @@ HRESULT WINAPI XGameSaveImpl::XGameSaveGetRemainingQuotaAsync( XGameSaveProvider
 {
     struct save_async *ctx;
 
-    if ( !provider ) return E_INVALIDARG;
+    if ( !provider || !async ) return E_INVALIDARG;
     if ( !( ctx = static_cast<std::remove_reference_t<decltype( ctx )>>( calloc( 1, sizeof( *ctx ) ) ) ) )
         return E_OUTOFMEMORY;
     ctx->kind = ASYNC_QUOTA;
     ctx->provider = provider;
+    provider_retain( provider );
     return begin_save_async( ctx, async, "XGameSaveGetRemainingQuotaAsync" );
 }
 
@@ -3259,16 +3379,17 @@ HRESULT WINAPI XGameSaveImpl::XGameSaveDeleteContainerAsync( XGameSaveProviderHa
 {
     struct save_async *ctx;
 
-    if ( !provider || !containerName ) return E_INVALIDARG;
+    if ( !provider || !containerName || !async ) return E_INVALIDARG;
     if ( !( ctx = static_cast<std::remove_reference_t<decltype( ctx )>>( calloc( 1, sizeof( *ctx ) ) ) ) )
         return E_OUTOFMEMORY;
     ctx->kind = ASYNC_DELETE;
-    ctx->provider = provider;
     if ( !( ctx->text = strdup( containerName ) ) )
     {
         free( ctx );
         return E_OUTOFMEMORY;
     }
+    ctx->provider = provider;
+    provider_retain( provider );
     return begin_save_async( ctx, async, "XGameSaveDeleteContainerAsync" );
 }
 
@@ -3311,22 +3432,21 @@ HRESULT WINAPI XGameSaveImpl::XGameSaveCreateContainer( XGameSaveProviderHandle 
     if ( !( container =
                 static_cast<std::remove_reference_t<decltype( container )>>( calloc( 1, sizeof( *container ) ) ) ) )
         return E_OUTOFMEMORY;
-    container->provider = provider;
     if ( !( container->name = strdup( containerName ) ) )
     {
         free( container );
         return E_OUTOFMEMORY;
     }
+    container->provider = provider;
+    container->refs = 1;
+    provider_retain( provider );
     *containerContext = container;
     return S_OK;
 }
 
 void WINAPI XGameSaveImpl::XGameSaveCloseContainer( XGameSaveContainerHandle context )
 {
-
-    if ( !context ) return;
-    free( context->name );
-    free( context );
+    container_release( context );
 }
 
 HRESULT WINAPI XGameSaveImpl::XGameSaveEnumerateBlobInfo( XGameSaveContainerHandle container, void *context,
@@ -3371,7 +3491,7 @@ HRESULT WINAPI XGameSaveImpl::XGameSaveReadBlobDataAsync( XGameSaveContainerHand
 {
     struct save_async *ctx;
 
-    if ( !container ) return E_INVALIDARG;
+    if ( !container || !async ) return E_INVALIDARG;
     if ( !( ctx = static_cast<std::remove_reference_t<decltype( ctx )>>( calloc( 1, sizeof( *ctx ) ) ) ) )
         return E_OUTOFMEMORY;
     ctx->kind = ASYNC_READ;
@@ -3413,28 +3533,21 @@ HRESULT WINAPI XGameSaveImpl::XGameSaveCreateUpdate( XGameSaveContainerHandle co
     if ( !container || !updateContext ) return E_INVALIDARG;
     if ( !( update = static_cast<std::remove_reference_t<decltype( update )>>( calloc( 1, sizeof( *update ) ) ) ) )
         return E_OUTOFMEMORY;
-    update->container = container;
     if ( containerDisplayName && !( update->display = strdup( containerDisplayName ) ) )
     {
         free( update );
         return E_OUTOFMEMORY;
     }
+    update->container = container;
+    update->refs = 1;
+    container_retain( container );
     *updateContext = update;
     return S_OK;
 }
 
 void WINAPI XGameSaveImpl::XGameSaveCloseUpdate( XGameSaveUpdateHandle context )
 {
-
-    if ( !context ) return;
-    for ( UINT32 i = 0; i < context->count; i++ )
-    {
-        free( context->ops[i].name );
-        free( context->ops[i].data );
-    }
-    free( context->ops );
-    free( context->display );
-    free( context );
+    update_release( context );
 }
 
 static HRESULT add_update_op( struct XGameSaveUpdate *update, const char *name, const UINT8 *data, SIZE_T size,
@@ -3443,6 +3556,21 @@ static HRESULT add_update_op( struct XGameSaveUpdate *update, const char *name, 
     struct update_op *op;
 
     if ( !update || !name || !*name ) return E_INVALIDARG;
+    update_retain( update );
+    if ( InterlockedCompareExchange( &update->in_flight, 1, 0 ) != 0 )
+    {
+        update_release( update );
+        return E_PENDING;
+    }
+    struct update_op_scope
+    {
+        struct XGameSaveUpdate *update;
+        ~update_op_scope()
+        {
+            InterlockedExchange( &update->in_flight, 0 );
+            update_release( update );
+        }
+    } guard{ update };
     for ( UINT32 i = 0; i < update->count; i++ )
         if ( !strcmp( update->ops[i].name, name ) ) return E_INVALIDARG;
     if ( update->count == update->capacity )
@@ -3489,18 +3617,33 @@ HRESULT WINAPI XGameSaveImpl::XGameSaveSubmitBlobDelete( XGameSaveUpdateHandle u
 
 HRESULT WINAPI XGameSaveImpl::XGameSaveSubmitUpdate( XGameSaveUpdateHandle updateContext )
 {
-
     if ( !updateContext ) return E_INVALIDARG;
-    return submit_update( updateContext );
+    update_retain( updateContext );
+    if ( InterlockedCompareExchange( &updateContext->in_flight, 1, 0 ) != 0 )
+    {
+        update_release( updateContext );
+        return E_PENDING;
+    }
+    HRESULT hr = submit_update( updateContext );
+    InterlockedExchange( &updateContext->in_flight, 0 );
+    update_release( updateContext );
+    return hr;
 }
 
 HRESULT WINAPI XGameSaveImpl::XGameSaveSubmitUpdateAsync( XGameSaveUpdateHandle updateContext, XAsyncBlock *async )
 {
     struct save_async *ctx;
 
-    if ( !updateContext ) return E_INVALIDARG;
+    if ( !updateContext || !async ) return E_INVALIDARG;
     if ( !( ctx = static_cast<std::remove_reference_t<decltype( ctx )>>( calloc( 1, sizeof( *ctx ) ) ) ) )
         return E_OUTOFMEMORY;
+    update_retain( updateContext );
+    if ( InterlockedCompareExchange( &updateContext->in_flight, 1, 0 ) != 0 )
+    {
+        update_release( updateContext );
+        free( ctx );
+        return E_PENDING;
+    }
     ctx->kind = ASYNC_SUBMIT;
     ctx->update = updateContext;
     return begin_save_async( ctx, async, "XGameSaveSubmitUpdateAsync" );
