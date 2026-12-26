@@ -547,6 +547,7 @@ extern "C" void WINAPI XodusSaveFilesMonitor( HWND window, HINSTANCE instance, c
         hr = E_OUTOFMEMORY;
         goto ready;
     }
+    provider->refs = 1;
     InitializeCriticalSection( &provider->cs );
     provider->scid = strdup( ipc->scid );
     provider->files = TRUE;
@@ -862,6 +863,11 @@ static DWORD WINAPI files_worker_thread( void *arg )
 static HRESULT WINAPI files_async_provider( XAsyncOp op, const XAsyncProviderData *data )
 {
     struct files_async *ctx = static_cast<files_async *>( data->context );
+    if ( op == XAsyncOp::Cleanup )
+    {
+        files_async_release( ctx );
+        return S_OK;
+    }
     IXThreadingImpl *threads;
     HRESULT hr = S_OK;
     if ( FAILED( hr = QueryApiImpl( CLSID_XThreadingImpl, IID_IXThreadingImpl, ( void ** )&threads ) ) ) return hr;
@@ -902,7 +908,6 @@ static HRESULT WINAPI files_async_provider( XAsyncOp op, const XAsyncProviderDat
         InterlockedExchange( &ctx->canceled, TRUE );
         break;
     case XAsyncOp::Cleanup:
-        files_async_release( ctx );
         break;
     }
     ( threads )->Release();
