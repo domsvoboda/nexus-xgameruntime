@@ -13,10 +13,18 @@ public:
     virtual HRESULT Request( XUserHandle user, const char *method, const std::string &url, const std::string &body, const char *contract, DWORD &status, std::string &reply ) noexcept = 0;
 };
 NetworkTransport &GetNetwork() noexcept;
+struct InviteProgress
+{
+    UINT32 accepted = 0, attempted = 0;
+};
+HRESULT SendPickerSelection( NetworkTransport &network, XUserHandle user, UINT64 owner, UINT32 title,
+                             const std::vector<std::string> &session, bool activity, bool many,
+                             const std::string &selection, const std::function<bool()> &active, InviteProgress &progress ) noexcept;
 HRESULT SendNetworkInvite( NetworkTransport &network, XUserHandle user, UINT32 title, const std::vector<std::string> &session, const std::string &recipient ) noexcept;
 enum class ActivityInviteMode { RequireConnection, AllowCurrentActivity };
 HRESULT SendActivityInvite( NetworkTransport &network, XUserHandle user, UINT64 owner, UINT32 title, const std::string &recipient, ActivityInviteMode mode = ActivityInviteMode::RequireConnection ) noexcept;
-HRESULT ParseNotification( const std::string &body, UINT64 receiver, UINT32 title, const Invitation &callback ) noexcept;
+HRESULT ParseRtaFrame( const std::string &body, IJsonArray **frame, DOUBLE *operation ) noexcept;
+HRESULT DispatchNotification( IJsonArray *frame, UINT32 subscription, bool registered, UINT64 receiver, UINT32 title, const Invitation &callback ) noexcept;
 class WebSocketReader
 {
     struct State;
