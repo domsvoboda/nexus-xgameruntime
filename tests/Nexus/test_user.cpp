@@ -982,6 +982,53 @@ TEST_F( NexusPrivilegeRefresh, ReplacementStopsInflightWorkAndShutdownStopsQueue
     EXPECT_EQ( nextTransport.rawCalls, 1u );
 }
 
+TEST_F( NexusPrivilegeRefresh, RepeatedSignInOfSameAccountKeepsEarlierHandleValidForPrivilegeResolution )
+{
+    ASSERT_NO_FATAL_FAILURE( SignIn( transport, next ) );
+    ASSERT_NE( user.get(), next.get() );
+    EXPECT_TRUE( xuser_is_current_user( user.get() ) );
+    EXPECT_TRUE( xuser_is_current_user( next.get() ) );
+
+    XUserImpl api( transport );
+    IXThreadingImpl *threads = nullptr;
+    ASSERT_EQ(
+        QueryApiImpl( CLSID_XThreadingImpl, __uuidof( IXThreadingImpl ), reinterpret_cast<void **>( &threads ) ),
+        S_OK );
+
+    XAsyncBlock resolve{};
+    ASSERT_EQ( api.XUserResolvePrivilegeWithUiAsync( user.get(), XUserPrivilegeOptions::AllUsers,
+                                                     XUserPrivilege::Multiplayer, &resolve ),
+               S_OK );
+    EXPECT_EQ( threads->XAsyncGetStatus( &resolve, TRUE ), S_OK );
+    EXPECT_EQ( api.XUserResolvePrivilegeWithUiResult( &resolve ), S_OK );
+
+    auto forged = CreateUser( transport );
+    forged->xuid = user->xuid;
+    memcpy( forged->xbox_msa_id, user->xbox_msa_id, sizeof( forged->xbox_msa_id ) );
+    memcpy( forged->store_msa_id, user->store_msa_id, sizeof( forged->store_msa_id ) );
+    forged->initDone = 1;
+    forged->initResult = S_OK;
+    EXPECT_FALSE( xuser_is_current_user( forged.get() ) );
+    XAsyncBlock rejected{};
+    EXPECT_EQ( api.XUserResolvePrivilegeWithUiAsync( forged.get(), XUserPrivilegeOptions::AllUsers,
+                                                     XUserPrivilege::Multiplayer, &rejected ),
+               E_INVALIDARG );
+
+    nextTransport.xid = nextTransport.claimXid = "2234567890123456";
+    User other;
+    ASSERT_NO_FATAL_FAILURE( SignIn( nextTransport, other ) );
+    EXPECT_FALSE( xuser_is_current_user( user.get() ) );
+    EXPECT_FALSE( xuser_is_current_user( next.get() ) );
+    EXPECT_TRUE( xuser_is_current_user( other.get() ) );
+    XAsyncBlock superseded{};
+    EXPECT_EQ( api.XUserResolvePrivilegeWithUiAsync( user.get(), XUserPrivilegeOptions::AllUsers,
+                                                     XUserPrivilege::Multiplayer, &superseded ),
+               E_INVALIDARG );
+    other->StopPrivilegeRefresh();
+    EXPECT_TRUE( wait_privilege_refresh( *other ) );
+    threads->Release();
+}
+
 TEST( NexusAuthentication, StoreUserRequiresActualMatchingMsaMetadata )
 {
     Apartment apartment;
