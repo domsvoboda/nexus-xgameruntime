@@ -21,6 +21,7 @@
 
 #include "XGameUi.h"
 #include "GameInvite/Events.h"
+#include "GameInvite/PlayerPicker.h"
 
 #include "MessageDialog.inc"
 
@@ -30,7 +31,6 @@ HRESULT WINAPI XGameUiImpl::XGameUiShowSendGameInviteAsync( XAsyncBlock *async, 
                                                             const char *invitationText,
                                                             const char *customActivationContext )
 {
-    ( void )0;
     return nexus::invites::BridgeAvailable() ? nexus::invites::ShowInvite( async, requestingUser, sessionConfigurationId, sessionTemplateName, sessionId, invitationText, customActivationContext ) : E_NOTIMPL;
 }
 
@@ -72,21 +72,19 @@ HRESULT WINAPI XGameUiImpl::XGameUiShowPlayerPickerAsync( XAsyncBlock *async, XU
                                                           UINT32 preSelectedPlayersCount, UINT64 *preSelectedPlayers,
                                                           UINT32 minSelectionCount, UINT32 maxSelectionCount )
 {
-    ( void )0;
-    return E_NOTIMPL;
+    return nexus::invites::ShowPlayers( async, requestingUser, promptText, selectFromPlayersCount, selectFromPlayers,
+                                               preSelectedPlayersCount, preSelectedPlayers, minSelectionCount, maxSelectionCount );
 }
 
 HRESULT WINAPI XGameUiImpl::XGameUiShowPlayerPickerResultCount( XAsyncBlock *async, UINT32 *resultPlayersCount )
 {
-    ( void )0;
-    return E_NOTIMPL;
+    return nexus::invites::PlayerResultCount( async, resultPlayersCount );
 }
 
 HRESULT WINAPI XGameUiImpl::XGameUiShowPlayerPickerResult( XAsyncBlock *async, UINT32 resultPlayersCount,
                                                            UINT64 *resultPlayers, UINT32 *resultPlayersUsed )
 {
-    ( void )0;
-    return E_NOTIMPL;
+    return nexus::invites::PlayerResult( async, resultPlayersCount, resultPlayers, resultPlayersUsed );
 }
 
 HRESULT WINAPI XGameUiImpl::XGameUiShowErrorDialogAsync( XAsyncBlock *async, HRESULT errorCode, const char *context )
@@ -374,7 +372,6 @@ HRESULT WINAPI XGameUiImpl::__PADDING_6__()
 HRESULT WINAPI XGameUiImpl::XGameUiShowMultiplayerActivityGameInviteAsync( XAsyncBlock *async,
                                                                            XUserHandle requestingUser )
 {
-    ( void )0;
     return nexus::invites::BridgeAvailable() ? nexus::invites::ShowActivityInvite( async, requestingUser ) : E_NOTIMPL;
 }
 

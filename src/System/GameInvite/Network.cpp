@@ -9,6 +9,7 @@
 #include <atomic>
 #include <deque>
 #include <mutex>
+#include <set>
 
 namespace nexus::invites
 {
@@ -151,13 +152,16 @@ public:
     }
 };
 NetworkTransport &GetNetwork() noexcept { static SignedNetwork network; return network; }
-HRESULT SendNetworkInvite( NetworkTransport &network, XUserHandle user, UINT32 title, const std::vector<std::string> &session, const std::string &recipient ) noexcept
+static HRESULT SendHandle( NetworkTransport &network, XUserHandle user, UINT32 title, const std::vector<std::string> &session,
+                           const std::string &recipient, const std::function<bool()> &active, InviteProgress &progress ) noexcept
 {
     try
     {
         if ( !title || session.size() != 5 || !Guid( session[0] ) || session[1].empty() || session[1].size() > 100 || session[2].empty() || session[2].size() > 100 || !UserId( recipient ) || session[3].size() > 1024 || session[4].size() > 1024 ) return E_INVALIDARG;
         const auto body = "{\"type\":\"invite\",\"version\":1,\"sessionRef\":{\"scid\":" + Quote( session[0] ) + ",\"templateName\":" + Quote( session[1] ) + ",\"name\":" + Quote( session[2] ) + "},\"invitedXuid\":" + Quote( recipient ) + ",\"inviteAttributes\":{\"titleId\":" + Quote( std::to_string( title ) ) + ( session[3].empty() ? "" : ",\"contextString\":" + Quote( session[3] ) ) + ( session[4].empty() ? "" : ",\"context\":" + Quote( session[4] ) ) + "}}";
         DWORD status = 0; std::string response;
+        if ( active && !active() ) return E_ABORT;
+        ++progress.attempted;
         const auto hr = network.Request( user, "POST", "https://sessiondirectory.xboxlive.com/handles", body, "107", status, response );
         if ( FAILED( hr ) || ( status != 200 && status != 201 ) ) return FAILED( hr ) ? hr : E_FAIL;
         IJsonValue *value = nullptr; if ( FAILED( Parse( response, &value ) ) ) return E_FAIL; Com<IJsonValue> parsed( value );
@@ -166,11 +170,25 @@ HRESULT SendNetworkInvite( NetworkTransport &network, XUserHandle user, UINT32 t
     }
     catch ( ... ) { return E_INVALIDARG; }
 }
-HRESULT SendActivityInvite( NetworkTransport &network, XUserHandle user, UINT64 owner, UINT32 title, const std::string &recipient, ActivityInviteMode mode ) noexcept
+HRESULT SendNetworkInvite( NetworkTransport &network, XUserHandle user, UINT32 title, const std::vector<std::string> &session, const std::string &recipient ) noexcept
+{
+    InviteProgress progress;
+    return SendHandle( network, user, title, session, recipient, {}, progress );
+}
+static HRESULT SendActivityBatch( NetworkTransport &network, XUserHandle user, UINT64 owner, UINT32 title,
+                                  const std::vector<std::string> &recipients, ActivityInviteMode mode,
+                                  const std::function<bool()> &active, InviteProgress &progress ) noexcept
 {
     try
     {
-        if ( !title || !owner || !UserId( recipient ) || recipient == std::to_string( owner ) ) return E_INVALIDARG;
+        if ( !title || !owner || recipients.empty() ) return E_INVALIDARG;
+        std::string invited;
+        for ( const auto &recipient : recipients )
+        {
+            if ( !invited.empty() ) invited += ',';
+            invited += Quote( recipient );
+        }
+        if ( active && !active() ) return E_ABORT;
         const auto root = "https://multiplayeractivity.xboxlive.com/titles/" + std::to_string( title );
         DWORD status = 0; std::string response;
         auto hr = network.Request( user, "POST", root + "/activities/query", "{\"users\":[" + Quote( std::to_string( owner ) ) + "]}", "1", status, response );
@@ -217,18 +235,83 @@ HRESULT SendActivityInvite( NetworkTransport &network, XUserHandle user, UINT64 
             // targeting the caller's current activity. Do not invent a join
             // context or try a second mutation if the request is not accepted.
         }
-        const auto body = ( connection.empty() ? std::string( "{" ) : "{\"connectionString\":" + Quote( connection ) + "," ) + "\"invitedUsers\":[" + Quote( recipient ) + "]}";
-        response.clear(); hr = network.Request( user, "POST", root + "/invites", body, "1", status, response );
+        const auto body = ( connection.empty() ? std::string( "{" ) : "{\"connectionString\":" + Quote( connection ) + "," ) + "\"invitedUsers\":[" + invited + "]}";
+        if ( active && !active() ) return E_ABORT;
+        progress.attempted = static_cast<UINT32>( recipients.size() );
+        response.clear(); status = 0; hr = network.Request( user, "POST", root + "/invites", body, "1", status, response );
         return SUCCEEDED( hr ) && ( status == 200 || status == 201 || status == 204 ) ? S_OK : FAILED( hr ) ? hr : E_FAIL;
     }
     catch ( ... ) { return E_INVALIDARG; }
 }
-HRESULT ParseNotification( const std::string &body, UINT64 receiver, UINT32 title, const Invitation &callback ) noexcept
+HRESULT SendActivityInvite( NetworkTransport &network, XUserHandle user, UINT64 owner, UINT32 title, const std::string &recipient, ActivityInviteMode mode ) noexcept
+try
 {
+    if ( !UserId( recipient ) || recipient == std::to_string( owner ) ) return E_INVALIDARG;
+    InviteProgress progress;
+    return SendActivityBatch( network, user, owner, title, { recipient }, mode, {}, progress );
+}
+catch ( ... ) { return E_OUTOFMEMORY; }
+
+HRESULT SendPickerSelection( NetworkTransport &network, XUserHandle user, UINT64 owner, UINT32 title,
+                             const std::vector<std::string> &session, bool activity, bool many,
+                             const std::string &selection, const std::function<bool()> &active, InviteProgress &progress ) noexcept
+try
+{
+    progress = {};
+    if ( !owner || !title || !active || selection.size() > 8192 ) return E_INVALIDARG;
+    // Validate the entire NXSI field before the first network operation. Never
+    // silently trim a list or interpret CSV as a legacy single-user response.
+    std::vector<std::string> recipients;
+    std::set<std::string> seen;
+    const auto self = std::to_string( owner );
+    for ( size_t start = 0; ; )
+    {
+        const auto end = selection.find( ',', start );
+        const auto recipient = selection.substr( start, end - start );
+        if ( !UserId( recipient ) || recipient == self || !seen.insert( recipient ).second ) return E_INVALIDARG;
+        recipients.push_back( recipient );
+        if ( end == std::string::npos ) break;
+        if ( !many ) return E_INVALIDARG;
+        start = end + 1;
+    }
+    if ( activity )
+    {
+        const auto hr = SendActivityBatch( network, user, owner, title, recipients, ActivityInviteMode::RequireConnection, active, progress );
+        // MPA confirms the whole request, not delivery to individual accounts.
+        if ( hr == S_OK ) progress.accepted = progress.attempted;
+        return hr;
+    }
+    // MPSD accepts one invitedXuid per handle. Keep the first error, continue
+    // with distinct recipients only, and never retry an uncertain mutation.
+    HRESULT result = S_OK;
+    for ( const auto &recipient : recipients )
+    {
+        const auto hr = SendHandle( network, user, title, session, recipient, active, progress );
+        if ( hr == E_ABORT ) return E_ABORT;
+        if ( hr == S_OK ) ++progress.accepted;
+        else if ( result == S_OK ) result = hr;
+    }
+    return result;
+}
+catch ( ... ) { return E_OUTOFMEMORY; }
+
+HRESULT ParseRtaFrame( const std::string &body, IJsonArray **frame, DOUBLE *operation ) noexcept
+{
+    *frame = nullptr;
     try
     {
         IJsonValue *value = nullptr; if ( FAILED( Parse( body, &value ) ) ) return E_INVALIDARG; Com<IJsonValue> parsed( value );
-        IJsonObject *root = nullptr; if ( FAILED( value->GetObject( &root ) ) ) return E_INVALIDARG; Com<IJsonObject> owned( root );
+        IJsonArray *array = nullptr; if ( FAILED( value->GetArray( &array ) ) ) return E_INVALIDARG; Com<IJsonArray> owned( array );
+        if ( FAILED( array->GetNumberAt( 0, operation ) ) ) return E_INVALIDARG;
+        *frame = owned.release();
+        return S_OK;
+    }
+    catch ( ... ) { return E_INVALIDARG; }
+}
+static HRESULT ParseNotification( IJsonObject *root, UINT64 receiver, UINT32 title, const Invitation &callback ) noexcept
+{
+    try
+    {
         const auto service = Text( root, L"service", false ); if ( service == "achievements" ) return E_INVALIDARG;
         IJsonObject *invite = nullptr;
         if ( SUCCEEDED( get_json_object( root, L"inviteHandle", &invite ) ) )
@@ -237,11 +320,28 @@ HRESULT ParseNotification( const std::string &body, UINT64 receiver, UINT32 titl
             const auto id = Text( invite, L"id" ), sender = Text( invite, L"senderXuid" ), protocol = Text( invite, L"inviteProtocol" );
             if ( !Guid( id ) || !UserId( sender ) || Text( invite, L"invitedXuid" ) != std::to_string( receiver ) || ( protocol != "ms-xbl-multiplayer" && protocol != "ms-xbl-multiplayer:" ) ) return E_INVALIDARG;
             IJsonObject *attributes = nullptr, *info = nullptr;
-            if ( FAILED( get_json_object( invite, L"inviteAttributes", &attributes ) ) || FAILED( get_json_object( invite, L"inviteInfo", &info ) ) ) { if ( attributes ) attributes->Release(); return E_INVALIDARG; }
-            Com<IJsonObject> attr( attributes ), details( info );
-            const auto game = Text( attributes, L"titleId", false ); if ( !game.empty() && game != std::to_string( title ) ) return E_ACCESSDENIED;
-            const auto context = Text( attributes, L"context", false ); if ( context.size() > 1024 ) return E_INVALIDARG;
-            callback( id, "ms-xbl-multiplayer://inviteHandleAccept?handle=" + id + "&invitedXuid=" + std::to_string( receiver ) + "&senderXuid=" + sender + "&context=" + Encode( context ), Text( info, L"sender" ), Expiration( Text( invite, L"expiration" ) ) );
+            // The subscription is title-scoped. XSAPI allows absent inviteAttributes,
+            // not a malformed object or an explicit title for a different game.
+            const auto hr = get_json_object( invite, L"inviteAttributes", &attributes );
+            if ( FAILED( hr ) && hr != WEB_E_JSON_VALUE_NOT_FOUND ) return E_INVALIDARG;
+            Com<IJsonObject> attr( attributes );
+            if ( FAILED( get_json_object( invite, L"inviteInfo", &info ) ) ) return E_INVALIDARG;
+            Com<IJsonObject> details( info );
+            std::string context;
+            if ( attributes )
+            {
+                IJsonValue *rawTitle = nullptr;
+                const auto status = get_json_value( attributes, L"titleId", &rawTitle );
+                Com<IJsonValue> supplied( rawTitle );
+                if ( status != WEB_E_JSON_VALUE_NOT_FOUND && ( FAILED( status ) || Text( attributes, L"titleId" ) != std::to_string( title ) ) ) return E_ACCESSDENIED;
+                IJsonValue *rawContext = nullptr;
+                const auto found = get_json_value( attributes, L"context", &rawContext );
+                Com<IJsonValue> optional( rawContext );
+                if ( found != WEB_E_JSON_VALUE_NOT_FOUND ) context = Text( attributes, L"context" );
+                if ( context.size() > 1024 ) return E_INVALIDARG;
+            }
+            // Only Core retains the URI. The UI key is not a join capability.
+            callback( NewId(), "ms-xbl-multiplayer://inviteHandleAccept?handle=" + id + "&invitedXuid=" + std::to_string( receiver ) + "&senderXuid=" + sender + "&context=" + Encode( context ), Text( info, L"sender" ), Expiration( Text( invite, L"expiration" ) ) );
             return S_OK;
         }
         if ( FAILED( get_json_object( root, L"notificationData", &invite ) ) ) return E_INVALIDARG;
@@ -253,6 +353,18 @@ HRESULT ParseNotification( const std::string &body, UINT64 receiver, UINT32 titl
         return S_OK;
     }
     catch ( ... ) { return E_INVALIDARG; }
+}
+HRESULT DispatchNotification( IJsonArray *frame, UINT32 subscription, bool registered, UINT64 receiver, UINT32 title, const Invitation &callback ) noexcept
+{
+    DOUBLE operation = 0, incoming = 0;
+    if ( !registered || !subscription || FAILED( frame->GetNumberAt( 0, &operation ) ) || operation != 3 ||
+         FAILED( frame->GetNumberAt( 1, &incoming ) ) || incoming != subscription ) return E_INVALIDARG;
+    IJsonObject *event = nullptr;
+    if ( FAILED( frame->GetObjectAt( 2, &event ) ) ) return E_INVALIDARG;
+    Com<IJsonObject> data( event );
+    // Wine's IJsonObject does not expose IJsonValue. Keep the parsed object
+    // alive through dispatch instead of stringifying and reparsing the event.
+    return ParseNotification( event, receiver, title, callback );
 }
 struct UpgradeState
 {
@@ -427,9 +539,10 @@ void Notifications::Tick( XUserHandle user, UINT32 title, const Invitation &call
             state->connected = true;
         }
         const auto received = state->reader.Next( state->frame ); if ( received == E_PENDING ) return; if ( FAILED( received ) ) { Close(); return; }
-        IJsonValue *value = nullptr; if ( FAILED( Parse( state->frame, &value ) ) ) { state->frame.clear(); return; } state->frame.clear(); Com<IJsonValue> parsed( value );
-        IJsonArray *array = nullptr; if ( FAILED( value->GetArray( &array ) ) ) return; Com<IJsonArray> frame( array ); DOUBLE operation = 0;
-        if ( FAILED( array->GetNumberAt( 0, &operation ) ) ) return;
+        IJsonArray *array = nullptr; DOUBLE operation = 0;
+        const auto decoded = ParseRtaFrame( state->frame, &array, &operation ); state->frame.clear();
+        if ( FAILED( decoded ) ) return;
+        Com<IJsonArray> frame( array );
         if ( operation == 1 )
         {
             DOUBLE request = 0, status = -1, subscription = 0;
@@ -442,15 +555,8 @@ void Notifications::Tick( XUserHandle user, UINT32 title, const Invitation &call
             IJsonValue *endpoint = nullptr; if ( FAILED( Parse( response, &endpoint ) ) ) { Close(); return; } Com<IJsonValue> answer( endpoint ); IJsonObject *object = nullptr;
             if ( FAILED( endpoint->GetObject( &object ) ) ) { Close(); return; } Com<IJsonObject> data( object ); state->endpoint = Text( object, L"endpointId" ); if ( state->endpoint.empty() || state->endpoint.size() > 128 ) Close();
         }
-        else if ( operation == 3 && state->subscription && !state->endpoint.empty() )
-        {
-            DOUBLE subscription = 0; IJsonObject *event = nullptr;
-            if ( FAILED( array->GetNumberAt( 1, &subscription ) ) || subscription != state->subscription || FAILED( array->GetObjectAt( 2, &event ) ) ) return; Com<IJsonObject> data( event );
-            IJsonValue *eventValue = nullptr;
-            if ( FAILED( event->QueryInterface( __uuidof( IJsonValue ), reinterpret_cast<void **>( &eventValue ) ) ) ) return;
-            Com<IJsonValue> eventOwned( eventValue );
-            HSTRING json = nullptr; if ( SUCCEEDED( eventValue->Stringify( &json ) ) ) { UINT32 length = 0; const auto *text = WindowsGetStringRawBuffer( json, &length ); std::string payload; const auto converted = ToUtf8( std::wstring_view( text, length ), payload ); WindowsDeleteString( json ); if ( SUCCEEDED( converted ) ) ParseNotification( payload, xuser_get_xuid( user ), title, callback ); }
-        }
+        else if ( operation == 3 )
+            DispatchNotification( array, state->subscription, !state->endpoint.empty(), xuser_get_xuid( user ), title, callback );
         else if ( operation == 4 ) Close();
     }
     catch ( ... ) { Close(); }

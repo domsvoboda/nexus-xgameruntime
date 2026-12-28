@@ -6,6 +6,17 @@
 class XGameUiImpl final : public nexus::StaticComObject<IXGameUiImpl4, IXGameUiImpl3, IXGameUiImpl2, IXGameUiImpl>
 {
 public:
+#if defined(__x86_64__) || defined(_M_X64)
+    HRESULT WINAPI QueryInterface( REFIID iid, void **out ) noexcept override
+    {
+        // The Windows x64 provider returns the same owned object for these two IIDs.
+        // Slots 0..50 coincide. Its reserved download/space/consent calls hit our
+        // argument-ignoring E_NOTIMPL stubs; native void Close ignores the result.
+        // This relies on the x64 calling convention, not x86 stdcall stack cleanup.
+        static constexpr IID compatible{ 0x72c4e70f, 0x4a67, 0x481b, { 0xbb, 0x84, 0xaa, 0x72, 0xed, 0xa1, 0x4f, 0xe5 } };
+        return StaticComObject::QueryInterface( iid == compatible ? __uuidof( IXGameUiImpl4 ) : iid, out );
+    }
+#endif
     HRESULT WINAPI XGameUiShowMessageDialogAsync( XAsyncBlock *async, const char *titleText, const char *contentText,
                                                   const char *firstButtonText, const char *secondButtonText,
                                                   const char *thirdButtonText, XGameUiMessageDialogButton defaultButton,

@@ -22,6 +22,9 @@ class Events
 {
     struct Registration;
     struct Delivery;
+    struct Claim;
+    struct Mailbox;
+    void PollMailbox( Mailbox &state, const std::string &receiver, const std::string &title );
     std::mutex lock;
     std::condition_variable changed;
     std::map<UINT64, std::shared_ptr<Registration>> registrations;
@@ -31,7 +34,7 @@ class Events
     Transport &transport;
     static DWORD WINAPI Run( void *context );
     static void CALLBACK Callback( void *context, BOOLEAN canceled );
-    HRESULT Submit( const std::shared_ptr<Registration> &registration, const std::string &uri, bool isPending );
+    HRESULT Submit( const std::shared_ptr<Registration> &registration, const std::string &uri, bool isPending, std::shared_ptr<Claim> claim = {} );
 public:
     explicit Events( Transport &transport, bool useWorker = true ) : useWorker( useWorker ), transport( transport ) {}
     HRESULT Register( EventKind kind, XTaskQueueHandle queue, void *context, EventCallbacks callbacks, XTaskQueueRegistrationToken *token );

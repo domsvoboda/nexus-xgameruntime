@@ -7,7 +7,7 @@
 #include <new>
 namespace nexus::invites
 {
-static const char inviteIdentity = 0, activityIdentity = 0;
+static const char inviteIdentity = 0, activityIdentity = 0, playersIdentity = 0;
 struct UiWork
 {
     LONG refs = 1;
@@ -15,10 +15,21 @@ struct UiWork
     IXThreadingImpl *threading = nullptr;
     XAsyncBlock *async = nullptr;
     DialogTask task;
+    PlayerResults players;
+    bool activity = false;
     void Retain() { InterlockedIncrement( &refs ); }
     void Release() { if ( !InterlockedDecrement( &refs ) ) delete this; }
     ~UiWork() { if ( threading ) threading->Release(); }
-    void Complete( HRESULT hr ) { if ( !completed.exchange( true ) ) threading->XAsyncComplete( async, hr, 0 ); }
+    void Complete( HRESULT hr )
+    {
+        if ( !completed.exchange( true ) )
+        {
+            // A zero-byte completion discards provider state. Keep even an empty
+            // selection consumable exactly once using a private one-byte result.
+            const SIZE_T bytes = players && SUCCEEDED( hr ) ? ( players->empty() ? 1 : players->size() * sizeof( UINT64 ) ) : 0;
+            threading->XAsyncComplete( async, hr, bytes );
+        }
+    }
 };
 struct UiWorker { UiWork *work; HMODULE module; };
 static DWORD WINAPI RunUi( void *context )
@@ -29,7 +40,11 @@ static DWORD WINAPI RunUi( void *context )
     const auto com = CoInitializeEx( nullptr, COINIT_MULTITHREADED );
     try { if ( !work->canceled ) hr = work->task( work->canceled ); }
     catch ( ... ) { hr = E_OUTOFMEMORY; }
+    // XAsyncComplete ignores E_PENDING. An unexpected pending status after
+    // polling has ended must not strand the caller's block indefinitely.
+    if ( hr == E_PENDING ) hr = E_FAIL;
     if ( work->canceled ) hr = E_ABORT;
+    work->task = {};
     work->Complete( hr ); work->Release();
     if ( SUCCEEDED( com ) ) CoUninitialize();
     FreeLibraryAndExitThread( start.module, 0 );
@@ -52,24 +67,57 @@ static HRESULT CALLBACK Provider( XAsyncOp operation, const XAsyncProviderData *
         return E_PENDING;
     }
     case XAsyncOp::Cancel: work->canceled = true; return S_OK;
-    case XAsyncOp::GetResult: return S_OK;
+    case XAsyncOp::GetResult:
+        if ( work->players && !work->players->empty() )
+            memcpy( data->buffer, work->players->data(), work->players->size() * sizeof( UINT64 ) );
+        return S_OK;
     case XAsyncOp::Cleanup: work->Release(); return S_OK;
     default: return E_NOTIMPL;
     }
 }
-HRESULT ScheduleDialog( XAsyncBlock *async, bool activity, DialogTask task )
+HRESULT ScheduleDialog( XAsyncBlock *async, bool activity, DialogTask task, PlayerResults players )
 {
     if ( !async || !task ) return E_INVALIDARG;
     auto *work = new ( std::nothrow ) UiWork; if ( !work ) return E_OUTOFMEMORY;
     HRESULT hr = E_OUTOFMEMORY;
     try
     {
-        work->task = std::move( task ); work->async = async;
+        work->task = std::move( task ); work->async = async; work->activity = activity;
+        work->players = std::move( players );
         hr = QueryApiImpl( CLSID_XThreadingImpl, IID_IXThreadingImpl, reinterpret_cast<void **>( &work->threading ) );
-        if ( SUCCEEDED( hr ) ) hr = work->threading->XAsyncBegin( async, work, activity ? &activityIdentity : &inviteIdentity, activity ? "XGameUiShowMultiplayerActivityGameInviteAsync" : "XGameUiShowSendGameInviteAsync", Provider );
+        const auto identity = work->players ? &playersIdentity : activity ? &activityIdentity : &inviteIdentity;
+        const auto name = work->players ? "XGameUiShowPlayerPickerAsync" : activity ? "XGameUiShowMultiplayerActivityGameInviteAsync" : "XGameUiShowSendGameInviteAsync";
+        if ( SUCCEEDED( hr ) ) hr = work->threading->XAsyncBegin( async, work, identity, name, Provider );
     }
     catch ( ... ) { hr = E_OUTOFMEMORY; }
     if ( FAILED( hr ) ) work->Release();
+    return hr;
+}
+HRESULT PlayerResultCount( XAsyncBlock *async, UINT32 *count )
+{
+    if ( !count ) return E_INVALIDARG;
+    *count = 0;
+    auto hr = nexus::GetAsyncStatusForIdentity( async, &playersIdentity );
+    if ( FAILED( hr ) ) return hr;
+    SIZE_T bytes = 0;
+    hr = x_threading_impl->XAsyncGetResultSize( async, &bytes );
+    if ( FAILED( hr ) ) return hr;
+    if ( !bytes ) return E_ILLEGAL_METHOD_CALL;
+    *count = static_cast<UINT32>( bytes / sizeof( UINT64 ) );
+    return S_OK;
+}
+HRESULT PlayerResult( XAsyncBlock *async, UINT32 capacity, UINT64 *players, UINT32 *used )
+{
+    if ( used ) *used = 0;
+    UINT32 count = 0;
+    auto hr = PlayerResultCount( async, &count );
+    if ( FAILED( hr ) ) return hr;
+    if ( capacity < count ) return E_NOT_SUFFICIENT_BUFFER;
+    if ( count && !players ) return E_INVALIDARG;
+    BYTE empty{};
+    hr = x_threading_impl->XAsyncGetResult( async, &playersIdentity, count ? count * sizeof( UINT64 ) : 1,
+                                          count ? static_cast<void *>( players ) : &empty, nullptr );
+    if ( SUCCEEDED( hr ) && used ) *used = count;
     return hr;
 }
 struct InviteRequest
@@ -83,29 +131,58 @@ struct InviteRequest
     HRESULT Run( const std::atomic<bool> &canceled )
     {
         std::vector<std::string> reply;
-        auto hr = GetBridge().Exchange( { "hello", std::to_string( xuser_get_xuid( user ) ), std::to_string( title ) }, reply );
-        if ( SUCCEEDED( hr ) && !canceled )
+        auto hr = PickerHello( GetBridge(), xuser_get_xuid( user ), title, [&] { return !canceled && xuser_is_current_user( user ); } );
+        if ( FAILED( hr ) ) return hr;
+        if ( canceled || !xuser_is_current_user( user ) ) return E_ABORT;
+        bool many = true;
         {
-            auto request = session; request.insert( request.begin(), id ); request.insert( request.begin(), "present" );
-            if ( activity ) request = { "present-activity", id };
+            auto request = session; request.insert( request.begin(), id ); request.insert( request.begin(), "present-many-v1" );
+            if ( activity ) request = { "present-activity-many-v1", id };
             hr = GetBridge().Exchange( request, reply );
+            // Only old Core's explicit unknown-operation reply allows a fresh
+            // single-user presentation, never a timeout, denial or failed send.
+            if ( hr == E_NOTIMPL && reply.empty() )
+            {
+                if ( canceled || !xuser_is_current_user( user ) ) return E_ABORT;
+                many = false;
+                request[0] = activity ? "present-activity" : "present";
+                hr = GetBridge().Exchange( request, reply );
+            }
+            // A rejected presentation does not own the ID and must not cancel
+            // a pre-existing request that happens to have the same ID.
+            if ( hr != S_OK ) return hr == E_PENDING ? E_ABORT : FAILED( hr ) ? hr : E_FAIL;
             const auto deadline = GetTickCount64() + 180000;
-            if ( SUCCEEDED( hr ) ) for ( ;; )
+            for ( ;; )
             {
                 if ( canceled || !xuser_is_current_user( user ) || GetTickCount64() >= deadline ) { hr = E_ABORT; break; }
-                hr = GetBridge().Exchange( { "selection", id }, reply );
+                hr = GetBridge().Exchange( { many ? "selection-many-v1" : "selection", id }, reply );
                 if ( hr == E_PENDING ) { Sleep( 200 ); continue; }
-                if ( SUCCEEDED( hr ) )
+                if ( hr != S_OK && SUCCEEDED( hr ) ) hr = E_FAIL;
+                if ( hr == S_OK )
                 {
+                    InviteProgress progress;
                     if ( reply.size() != 1 ) hr = E_INVALIDARG;
-                    else if ( canceled || !xuser_is_current_user( user ) ) hr = E_ABORT;
-                    else hr = activity ? SendActivityInvite( GetNetwork(), user, xuser_get_xuid( user ), title, reply[0] ) : SendNetworkInvite( GetNetwork(), user, title, session, reply[0] );
-                    GetBridge().Exchange( { "complete", id, std::to_string( static_cast<UINT32>( hr ) ) }, reply );
+                    else if ( canceled || !xuser_is_current_user( user ) || GetTickCount64() >= deadline ) hr = E_ABORT;
+                    else
+                    {
+                        const auto sendDeadline = GetTickCount64() + 180000;
+                        hr = SendPickerSelection( GetNetwork(), user, xuser_get_xuid( user ), title, session, activity, many, reply[0],
+                            [&] { return !canceled && xuser_is_current_user( user ) && GetTickCount64() < sendDeadline; }, progress );
+                    }
+                    if ( hr == E_PENDING ) hr = E_FAIL;
+                    std::vector<std::string> complete{ many ? "complete-many-v1" : "complete", id, std::to_string( static_cast<UINT32>( hr ) ) };
+                    if ( many )
+                    {
+                        complete.push_back( std::to_string( progress.accepted ) );
+                        complete.push_back( std::to_string( progress.attempted ) );
+                    }
+                    GetBridge().Exchange( complete, reply );
+                    return hr;
                 }
                 break;
             }
         }
-        if ( FAILED( hr ) || canceled ) GetBridge().Exchange( { "cancel", id }, reply );
+        if ( FAILED( hr ) || canceled ) GetBridge().Exchange( { many ? "cancel-many-v1" : "cancel", id }, reply );
         return hr;
     }
 };
