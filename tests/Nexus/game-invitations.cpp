@@ -3,6 +3,8 @@
 #include "../../src/System/GameInvite/Events.h"
 #include "../../src/System/GameInvite/Network.h"
 #include "../../src/System/GameInvite/Dialog.h"
+#include "../../src/System/XGameUi.h"
+#include "../../src/System/GameInvite/PlayerPicker.h"
 #include <thread>
 #include <cstdio>
 #include <string>
@@ -63,8 +65,132 @@ static void Callbacks()
     CHECK( "invalid-unregister", !events.Unregister( EventKind::Accepted, accepted, TRUE ) );
     CHECK( "no-network-in-closed-fixture", !closed.calls ); x_threading_impl->XTaskQueueCloseHandle( queue );
 }
+static void PlayerSelections()
+{
+    UINT64 ids[]{ 41, 42, 43 }, initial[]{ 42, 43 }, bad[]{ 42, 42 }, other = 88;
+    PlayerPicker picker;
+    CHECK( "players-prepare", picker.Prepare( "Team", 3, ids, 2, initial, 1, 2 ) );
+    picker.present[1] = id;
+    CHECK( "players-copy", ( picker.present == std::vector<std::string>{ "present-players-v1", id, "Team", "1", "2", "41,42,43", "42,43" } ) );
+    CHECK( "players-no-duplicates", !PlayerPicker{}.Prepare( "", 2, bad, 0, nullptr, 0, 1 ) );
+    CHECK( "players-no-foreign-preselection", !PlayerPicker{}.Prepare( "", 3, ids, 1, &other, 0, 2 ) );
+    CHECK( "players-no-duplicate-preselection", !PlayerPicker{}.Prepare( "", 3, ids, 2, bad, 0, 2 ) );
+    CHECK( "players-no-overselection", !PlayerPicker{}.Prepare( "", 3, ids, 2, initial, 0, 1 ) );
+    CHECK( "players-minimum-reachable", !PlayerPicker{}.Prepare( "", 3, ids, 0, nullptr, 4, 5 ) );
+    CHECK( "players-maximum-larger-than-list", PlayerPicker{}.Prepare( "", 3, ids, 0, nullptr, 0, 10 ) );
+    CHECK( "players-no-truncation", !PlayerPicker{}.Prepare( std::string( 8193, 'a' ).c_str(), 3, ids, 0, nullptr, 0, 1 ) );
+    CHECK( "players-no-invalid-utf8", !PlayerPicker{}.Prepare( "\xff", 3, ids, 0, nullptr, 0, 1 ) );
+    CHECK( "players-no-control", !PlayerPicker{}.Prepare( "\xc2\x81", 3, ids, 0, nullptr, 0, 1 ) );
+    std::vector<UINT64> output;
+    for ( auto invalid : { "", "88", "41,41", "41,42,43", "042", "42,", ",42", "42x", "18446744073709551616" } )
+        CHECK( "players-validate-result", FAILED( picker.Decode( invalid, output ) ) && output.empty() );
+    struct Peer final : Transport
+    {
+        std::vector<std::string> ops;
+        HRESULT show = S_OK, select = S_OK, firstHello = S_OK;
+        HRESULT Exchange( const std::vector<std::string> &request, std::vector<std::string> &reply ) noexcept override
+        {
+            ops.push_back( request[0] );
+            if ( request[0] == "hello" && ops.size() == 1 ) return firstHello;
+            if ( request[0] == "present-players-v1" ) return show;
+            if ( request[0] == "selection-players-v1" ) { reply = { "43,41" }; return select; }
+            return S_OK;
+        }
+    } peer;
+    auto active = [] { return true; };
+    CHECK( "players-select", picker.Run( peer, 42, 123, active, output ) == S_OK && ( output == std::vector<UINT64>{ 43, 41 } ) );
+    CHECK( "players-no-send", ( peer.ops == std::vector<std::string>{ "hello", "present-players-v1", "selection-players-v1" } ) );
+    peer.ops.clear(); peer.show = E_NOTIMPL;
+    CHECK( "players-old-peer-no-fallback", picker.Run( peer, 42, 123, active, output ) == E_NOTIMPL && peer.ops.size() == 2 );
+    peer.ops.clear(); peer.show = S_OK; peer.select = E_ABORT;
+    CHECK( "players-cancel", picker.Run( peer, 42, 123, active, output ) == E_ABORT && peer.ops.back() == "cancel-players-v1" );
+    peer.ops.clear();
+    CHECK( "players-user-change", picker.Run( peer, 42, 123, [&] { return peer.ops.size() < 2; }, output ) == E_ABORT && peer.ops.back() == "cancel-players-v1" );
+    peer.ops.clear(); peer.firstHello = E_PENDING; peer.select = S_OK;
+    CHECK( "identity-pending-retry-hello-only", picker.Run( peer, 42, 123, active, output ) == S_OK && ( peer.ops == std::vector<std::string>{ "hello", "hello", "present-players-v1", "selection-players-v1" } ) );
+    peer.ops.clear();
+    CHECK( "identity-cancel-while-pending", PickerHello( peer, 42, 123, [&] { return peer.ops.empty(); } ) == E_ABORT && peer.ops.size() == 1 );
+    peer.ops.clear();
+    CHECK( "identity-timeout-no-presentation", PickerHello( peer, 42, 123, active, 50 ) == HRESULT_FROM_WIN32( ERROR_TIMEOUT ) && peer.ops.size() == 1 );
+    peer.ops.clear(); peer.firstHello = E_ACCESSDENIED;
+    CHECK( "identity-denied-no-retry", picker.Run( peer, 42, 123, active, output ) == E_ACCESSDENIED && peer.ops.size() == 1 );
+    XTaskQueueHandle queue{};
+    CHECK( "players-queue", x_threading_impl->XTaskQueueCreate( XTaskQueueDispatchMode::Manual, XTaskQueueDispatchMode::Manual, &queue ) == S_OK );
+    XGameUiImpl ui;
+    for ( const bool empty : { false, true } )
+    {
+        XAsyncBlock async{}; async.queue = queue;
+        auto values = std::make_shared<std::vector<UINT64>>();
+        if ( !empty ) *values = { 43, 41 };
+        CHECK( "players-schedule", ScheduleDialog( &async, false, []( const auto & ) { return S_OK; }, values ) == S_OK );
+        UINT32 count = 9, used = 9; UINT64 result[]{ 0, 0, 99 };
+        CHECK( "players-pending", ui.XGameUiShowPlayerPickerResultCount( &async, &count ) == E_PENDING && !count );
+        CHECK( "players-dispatch", x_threading_impl->XTaskQueueDispatch( queue, XTaskQueuePort::Work, 1000 ) );
+        CHECK( "players-ready", x_threading_impl->XAsyncGetStatus( &async, TRUE ) == S_OK );
+        CHECK( "players-type", ShowInviteResult( &async ) == E_INVALIDARG );
+        CHECK( "players-count", ui.XGameUiShowPlayerPickerResultCount( &async, &count ) == S_OK && count == values->size() );
+        if ( !empty )
+        {
+            CHECK( "players-too-small", ui.XGameUiShowPlayerPickerResult( &async, 1, result, &used ) == E_NOT_SUFFICIENT_BUFFER && !used && !result[0] );
+            CHECK( "players-null", ui.XGameUiShowPlayerPickerResult( &async, 3, nullptr, nullptr ) == E_INVALIDARG );
+        }
+        CHECK( "players-result", ui.XGameUiShowPlayerPickerResult( &async, empty ? 0 : 3, empty ? nullptr : result, &used ) == S_OK && used == count && result[2] == 99 && ( empty || ( result[0] == 43 && result[1] == 41 ) ) );
+        CHECK( "players-consumed", FAILED( ui.XGameUiShowPlayerPickerResult( &async, 3, result, nullptr ) ) );
+    }
+    x_threading_impl->XTaskQueueCloseHandle( queue );
+}
+static void GroupInvites()
+{
+    const std::vector<std::string> session{ scid, "room", "live-session", "///text", "context" };
+    InviteProgress progress;
+    struct GroupNetwork final : NetworkTransport
+    {
+        Network stub;
+        unsigned failAt = 0;
+        HRESULT Request( XUserHandle user, const char *method, const std::string &url, const std::string &body,
+                         const char *contract, DWORD &status, std::string &reply ) noexcept override
+        {
+            const auto hr = stub.Request( user, method, url, body, contract, status, reply );
+            if ( stub.calls.size() == failAt ) { status = 403; return E_ACCESSDENIED; }
+            return hr;
+        }
+    } network;
+    auto &calls = network.stub.calls;
+    auto send = [&]( bool activity, const std::string &csv, bool many = true, size_t stopAt = SIZE_MAX ) {
+        calls.clear();
+        return SendPickerSelection( network, nullptr, 42, 123, session, activity, many, csv,
+                                    [&] { return calls.size() < stopAt; }, progress );
+    };
+    for ( const bool activity : { false, true } )
+    {
+        for ( auto invalid : { "", "0", "43,42", "43,43", "43,", ",43", "43,,44", "43, 44", "43,+44", "43,044", "43,18446744073709551616" } )
+            CHECK( "group-no-partial-malformed", send( activity, invalid ) == E_INVALIDARG && calls.empty() && !progress.accepted && !progress.attempted );
+        CHECK( "group-no-legacy-truncation", send( activity, "43,44", false ) == E_INVALIDARG && calls.empty() );
+        CHECK( "group-legacy-single", send( activity, "43", false ) == S_OK && progress.attempted == 1 && progress.accepted == 1 );
+        CHECK( "group-pre-cancel", send( activity, "43,44", true, 0 ) == E_ABORT && calls.empty() && !progress.attempted );
+    }
+    CHECK( "mpsd-one-per-person", send( false, "43,44,45" ) == S_OK && calls.size() == 3 && progress.accepted == 3 && progress.attempted == 3 );
+    for ( size_t i = 0; i < calls.size(); ++i )
+        CHECK( "mpsd-preserve-session-order", calls[i].url.ends_with( "/handles" ) && calls[i].body.find( "\"invitedXuid\":\"" + std::to_string( 43 + i ) + "\"" ) != std::string::npos && calls[i].body.find( "live-session" ) != std::string::npos && calls[i].body.find( "///text" ) != std::string::npos );
+    network.failAt = 2;
+    CHECK( "mpsd-partial-no-replay", send( false, "43,44,45" ) == E_ACCESSDENIED && calls.size() == 3 && progress.attempted == 3 && progress.accepted == 2 && calls.back().body.find( "\"45\"" ) != std::string::npos );
+    CHECK( "mpa-batch-rejected-no-retry", send( true, "43,44,45" ) == E_ACCESSDENIED && calls.size() == 2 && progress.attempted == 3 && !progress.accepted );
+    network.failAt = 0;
+    CHECK( "mpsd-stop-between-handles", send( false, "43,44,45", true, 1 ) == E_ABORT && calls.size() == 1 && progress.attempted == 1 && progress.accepted == 1 );
+    CHECK( "mpa-stop-after-query", send( true, "43,44", true, 1 ) == E_ABORT && calls.size() == 1 && !progress.attempted && !progress.accepted );
+    CHECK( "mpa-one-batch", send( true, "43,44,45" ) == S_OK && calls.size() == 2 && progress.attempted == 3 && progress.accepted == 3 && calls[0].url.ends_with( "/activities/query" ) && calls[1].url.ends_with( "/invites" ) && calls[1].body == R"({"connectionString":"actual synthetic activity","invitedUsers":["43","44","45"]})" );
+    std::string csv;
+    for ( unsigned i = 0; i < 1365; ++i ) csv += std::to_string( 10000 + i ) + ',';
+    csv += "99";
+    CHECK( "group-exact-wire-limit", csv.size() == 8192 && send( true, csv ) == S_OK && progress.accepted == 1366 );
+    CHECK( "group-no-oversize-truncation", send( true, csv + "9" ) == E_INVALIDARG && calls.empty() );
+    network.stub.activity = R"({"userActivities":[]})";
+    CHECK( "mpa-picker-needs-real-connection", send( true, "43,44" ) == E_ACCESSDENIED && calls.size() == 1 && !progress.attempted );
+}
 static void Requests()
 {
+    GroupInvites();
+    PlayerSelections();
     const std::vector<std::string> session{ scid, "lobby", "actual-session", "", "opaque context" };
     Network network;
     CHECK( "actual-mpsd-shape", SendNetworkInvite( network, nullptr, 123, session, "43" ) == S_OK );
@@ -174,11 +300,32 @@ static void UnregisterWait()
     CHECK( "new-registration-after-revoke", events.Register( EventKind::Accepted, queue, &seen, { Accepted }, &token ) == S_OK ); Drain( queue ); CHECK( "revoked-cached-capability-not-replayed", !seen.accepted );
     events.Unregister( EventKind::Accepted, token, TRUE ); x_threading_impl->XTaskQueueCloseHandle( queue );
 }
+static HRESULT DispatchFrame( const std::string &body, UINT32 subscription, bool registered, UINT64 receiver, UINT32 title, const Invitation &callback )
+{
+    IJsonArray *array = nullptr; DOUBLE operation = 0;
+    auto hr = ParseRtaFrame( body, &array, &operation );
+    if ( FAILED( hr ) ) return hr;
+    hr = DispatchNotification( array, subscription, registered, receiver, title, callback );
+    array->Release();
+    if ( hr == E_NOINTERFACE ) printf( "RTA event: E_NOINTERFACE\n" );
+    return hr;
+}
+static HRESULT ParseNotification( const std::string &payload, UINT64 receiver, UINT32 title, const Invitation &callback )
+{
+    return DispatchFrame( "[3,7," + payload + "]", 7, true, receiver, title, callback );
+}
 static void Incoming()
 {
     unsigned delivered = 0; std::string actual;
-    const Invitation callback = [&]( const std::string &token, const std::string &text, const std::string &sender, UINT64 expires ) { ++delivered; actual = text; CHECK( "actual-notification-fields", !token.empty() && sender == "Example" && expires > 0 ); };
+    const Invitation callback = [&]( const std::string &token, const std::string &text, const std::string &sender, UINT64 expires ) { ++delivered; actual = text; CHECK( "actual-notification-fields", !token.empty() && token != id && sender == "Example" && expires > 0 ); };
     const std::string first = std::string( "{\"inviteHandle\":{\"id\":\"" ) + id + "\",\"invitedXuid\":\"42\",\"senderXuid\":\"43\",\"inviteProtocol\":\"ms-xbl-multiplayer\",\"expiration\":\"2030-01-01T00:00:00Z\",\"inviteAttributes\":{\"titleId\":\"123\",\"context\":\"\"},\"inviteInfo\":{\"sender\":\"Example\"}}}";
+    const auto frame = "[3,7," + first + "]";
+    CHECK( "wrong-subscription", FAILED( DispatchFrame( frame, 8, true, 42, 123, callback ) ) );
+    CHECK( "missing-subscription", FAILED( DispatchFrame( "[3,0," + first + "]", 0, true, 42, 123, callback ) ) );
+    CHECK( "unregistered-endpoint", FAILED( DispatchFrame( frame, 7, false, 42, 123, callback ) ) );
+    CHECK( "wrong-operation", FAILED( DispatchFrame( "[1,7," + first + "]", 7, true, 42, 123, callback ) ) );
+    CHECK( "missing-event", FAILED( DispatchFrame( "[3,7]", 7, true, 42, 123, callback ) ) );
+    CHECK( "invalid-envelope-never-delivered", delivered == 0 );
     CHECK( "mpsd-notification", ParseNotification( first, 42, 123, callback ) == S_OK && delivered == 1 && actual == uri );
     CHECK( "receiver-bound", FAILED( ParseNotification( first, 99, 123, callback ) ) && delivered == 1 );
     CHECK( "title-bound", FAILED( ParseNotification( first, 42, 124, callback ) ) && delivered == 1 );
@@ -192,7 +339,25 @@ static void Incoming()
         CHECK( "malformed-expiration-rejected", FAILED( ParseNotification( invalid, 42, 123, callback ) ) && delivered == 2 );
     }
     CHECK( "other-service-rejected", FAILED( ParseNotification( "{\"service\":\"achievements\"," + first.substr( 1 ), 42, 123, callback ) ) && delivered == 2 );
+    auto minimal = first;
+    const auto begin = minimal.find( "\"inviteAttributes\":" );
+    minimal.erase( begin, minimal.find( "\"inviteInfo\":" ) - begin );
+    CHECK( "absent-attributes", ParseNotification( minimal, 42, 123, callback ) == S_OK && delivered == 3 && actual == uri );
+    CHECK( "minimal-wrong-receiver", FAILED( ParseNotification( minimal, 99, 123, callback ) ) );
+    for ( const auto *bad : { "null", "[]", "{\"titleId\":124}", "{\"titleId\":\"124\"}", "{\"context\":42}" } )
+    {
+        auto invalid = minimal;
+        invalid.insert( begin, std::string( "\"inviteAttributes\":" ) + bad + "," );
+        CHECK( "invalid-attributes", FAILED( ParseNotification( invalid, 42, 123, callback ) ) );
+    }
+    auto missingInfo = minimal;
+    missingInfo.replace( begin, sizeof( "\"inviteInfo\"" ) - 1, "\"otherInfo\"" );
+    CHECK( "missing-info", FAILED( ParseNotification( missingInfo, 42, 123, callback ) ) );
     for ( const auto &bad : { std::string( "{}" ), std::string( "[]" ), std::string( "null" ), std::string( "not JSON" ), std::string( 65537, 'x' ) } ) CHECK( "malformed-notification", FAILED( ParseNotification( bad, 42, 123, callback ) ) );
+    CHECK( "invalid-payload-never-delivered", delivered == 3 );
+    auto contextual = first;
+    contextual.insert( contextual.find( "\"context\":\"" ) + sizeof( "\"context\":\"" ) - 1, "A & B" );
+    CHECK( "mpsd-context-preserved", ParseNotification( contextual, 42, 123, callback ) == S_OK && delivered == 4 && actual == std::string( uri ) + "A%20%26%20B" );
 }
 static void Socket( const char *text )
 {

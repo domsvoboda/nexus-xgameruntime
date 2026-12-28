@@ -170,6 +170,47 @@ TEST( NexusOptionalAbi, XGameUiLegacyClassIdReturnsOwnedDefaultInterface )
     versioned->Release();
 }
 
+TEST( NexusOptionalAbi, XGameUiExactCompatibleIidIsX64Only )
+{
+    Module module;
+    constexpr IID iid{ 0x72c4e70f, 0x4a67, 0x481b, { 0xbb, 0x84, 0xaa, 0x72, 0xed, 0xa1, 0x4f, 0xe5 } };
+    auto other = iid; other.Data4[7] ^= 1;
+    void *result = reinterpret_cast<void *>( 1 );
+    EXPECT_EQ( module.Query( CLSID_XGameUiImpl, other, &result ), E_NOINTERFACE );
+    EXPECT_EQ( result, nullptr );
+    EXPECT_EQ( module.Query( CLSID_XGameUiImpl, iid, nullptr ), E_POINTER );
+#if defined(__x86_64__) || defined(_M_X64)
+    ASSERT_EQ( module.Query( CLSID_XGameUiImpl, iid, &result ), S_OK );
+    ASSERT_NE( result, nullptr );
+    const auto release = []( IUnknown *provider ) { provider->Release(); };
+    std::unique_ptr<IUnknown, decltype( release )> ui{ static_cast<IUnknown *>( result ), release };
+    ASSERT_EQ( ui->QueryInterface( IID_IXGameUiImpl4, &result ), S_OK );
+    EXPECT_EQ( result, ui.get() );
+    const auto count = ui->Release();
+    ASSERT_EQ( ui->QueryInterface( iid, &result ), S_OK );
+    EXPECT_EQ( result, ui.get() );
+    EXPECT_EQ( ui->Release(), count );
+    const auto table = *reinterpret_cast<void ***>( ui.get() );
+    using Download = HRESULT( WINAPI * )( void *, XAsyncBlock *, UINT64 );
+    using Named = HRESULT( WINAPI * )( void *, XAsyncBlock *, const char *, UINT64 );
+    using Consent = HRESULT( WINAPI * )( void *, XAsyncBlock *, const char * );
+    using Result = HRESULT( WINAPI * )( void *, XAsyncBlock *, bool * );
+    using Close = void( WINAPI * )( void *, XGameUiTextEntryHandle );
+    using Last = HRESULT( WINAPI * )( void *, XGameUiCallbackHandle );
+    EXPECT_EQ( reinterpret_cast<Download>( table[20] )( ui.get(), nullptr, 42 ), E_NOTIMPL );
+    for ( auto slot : { 22, 28 } ) EXPECT_EQ( reinterpret_cast<Named>( table[slot] )( ui.get(), nullptr, "test", 42 ), E_NOTIMPL );
+    EXPECT_EQ( reinterpret_cast<Consent>( table[32] )( ui.get(), nullptr, "test" ), E_NOTIMPL );
+    bool untouched = true;
+    for ( auto slot : { 21, 23, 29, 33 } ) EXPECT_EQ( reinterpret_cast<Result>( table[slot] )( ui.get(), nullptr, &untouched ), E_NOTIMPL );
+    EXPECT_TRUE( untouched );
+    reinterpret_cast<Close>( table[35] )( ui.get(), nullptr );
+    EXPECT_EQ( reinterpret_cast<Last>( table[50] )( ui.get(), nullptr ), E_NOTIMPL );
+#else
+    EXPECT_EQ( module.Query( CLSID_XGameUiImpl, iid, &result ), E_NOINTERFACE );
+    EXPECT_EQ( result, nullptr );
+#endif
+}
+
 TEST( NexusMessageDialog, ValidatesInputsAndCancelsBeforeShowing )
 {
     Module module;

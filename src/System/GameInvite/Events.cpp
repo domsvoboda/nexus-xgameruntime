@@ -3,6 +3,8 @@
 #include "Network.h"
 #include "../../Runtime/Configuration.h"
 #include <new>
+#include <atomic>
+#include <chrono>
 
 namespace nexus::invites
 {
@@ -19,7 +21,14 @@ struct Events::Registration
     unsigned running = 0;
     ~Registration() { if ( threading ) { if ( queue ) threading->XTaskQueueCloseHandle( queue ); threading->Release(); } }
 };
-struct Events::Delivery { std::shared_ptr<Registration> registration; std::string uri; bool pending; };
+struct Events::Claim
+{
+    std::string id;
+    std::atomic<bool> entered{ false };
+    std::chrono::steady_clock::time_point deadline;
+};
+struct Events::Mailbox { bool supported = true; std::shared_ptr<Claim> last; };
+struct Events::Delivery { std::shared_ptr<Registration> registration; std::string uri; bool pending; std::shared_ptr<Claim> claim; };
 static thread_local const void *currentRegistration;
 void CALLBACK Events::Callback( void *context, BOOLEAN canceled )
 {
@@ -28,6 +37,11 @@ void CALLBACK Events::Callback( void *context, BOOLEAN canceled )
     auto &owner = *registration->owner;
     std::unique_lock guard( owner.lock );
     if ( canceled || registration->removed ) return;
+    if ( delivery->claim )
+    {
+        if ( std::chrono::steady_clock::now() >= delivery->claim->deadline ) return;
+        delivery->claim->entered = true;
+    }
     ++registration->running;
     guard.unlock();
     struct Completion
@@ -46,9 +60,9 @@ void CALLBACK Events::Callback( void *context, BOOLEAN canceled )
     else if ( registration->kind == EventKind::Protocol ) registration->callbacks.protocol( registration->context, delivery->uri.c_str() );
     else registration->callbacks.invite( registration->context, delivery->uri.c_str() );
 }
-HRESULT Events::Submit( const std::shared_ptr<Registration> &registration, const std::string &uri, bool isPending )
+HRESULT Events::Submit( const std::shared_ptr<Registration> &registration, const std::string &uri, bool isPending, std::shared_ptr<Claim> claim )
 {
-    auto *delivery = new ( std::nothrow ) Delivery{ registration, uri, isPending };
+    auto *delivery = new ( std::nothrow ) Delivery{ registration, uri, isPending, claim };
     if ( !delivery ) return E_OUTOFMEMORY;
     const auto hr = registration->threading->XTaskQueueSubmitCallback( registration->queue, XTaskQueuePort::Completion, delivery, Callback );
     if ( FAILED( hr ) ) delete delivery;
@@ -114,6 +128,42 @@ void Events::Deliver( const std::string &uri, bool isPending ) try
     for ( const auto &registration : selected ) Submit( registration, uri, isPending );
 }
 catch ( ... ) {}
+// One claim, one fanout to the ready registration snapshot. Never populate
+// accepted/pending: a later registration must not replay a mailbox activation.
+void Events::PollMailbox( Mailbox &state, const std::string &receiver, const std::string &title ) try
+{
+    if ( !state.supported ) return;
+    std::vector<std::shared_ptr<Registration>> selected;
+    {
+        std::lock_guard guard( lock );
+        for ( const auto &[id, registration] : registrations )
+            if ( !registration->removed && registration->kind != EventKind::Pending ) selected.push_back( registration );
+    }
+    std::string ack, status;
+    const auto start = std::chrono::steady_clock::now();
+    if ( state.last )
+    {
+        if ( state.last->entered ) status = "entered";
+        else if ( state.last.use_count() == 1 ) status = state.last->entered ? "entered" : "none";
+        else if ( start >= state.last->deadline ) status = "unknown";
+        if ( !status.empty() ) ack = state.last->id;
+    }
+    std::vector<std::string> reply;
+    const auto hr = transport.Exchange( { "mailbox-v1", receiver, title, selected.empty() ? "0" : "1", ack, status }, reply );
+    if ( hr == E_NOTIMPL ) state.supported = false;
+    if ( hr != S_OK ) return;
+    if ( !ack.empty() ) state.last.reset();
+    if ( selected.empty() || state.last || reply.size() != 4 || reply[0] != "mailbox-v1" || reply[1].size() != 36 ||
+         reply[2].empty() || reply[2].size() > 4096 || reply[3].empty() || reply[3].size() > 4 ) return;
+    unsigned ttl = 0;
+    for ( const auto ch : reply[3] ) { if ( ch < '0' || ch > '9' ) return; ttl = ttl * 10 + ch - '0'; }
+    if ( !ttl || ttl > 3000 ) return;
+    auto claim = std::make_shared<Claim>();
+    claim->id = reply[1]; claim->deadline = start + std::chrono::milliseconds( ttl );
+    state.last = claim;
+    for ( const auto &registration : selected ) Submit( registration, reply[2], false, claim );
+}
+catch ( ... ) {} // Never retry an uncertain claim or stop ordinary event handling.
 void Events::Revoke()
 {
     std::map<UINT64, std::shared_ptr<Registration>> removed;
@@ -130,6 +180,7 @@ DWORD WINAPI Events::Run( void *context )
     try
     {
     Notifications notifications;
+    Mailbox mailbox;
     for ( ;; )
     {
         bool active;
@@ -144,7 +195,7 @@ DWORD WINAPI Events::Run( void *context )
             if ( SUCCEEDED( hr ) )
             {
                 notifications.Tick( user, config->titleId, [&]( const std::string &id, const std::string &uri, const std::string &sender, UINT64 expires ) {
-                    if ( SUCCEEDED( events.transport.Exchange( { "notify", id, uri, sender, std::to_string( expires ) }, reply ) ) ) events.Deliver( uri, true );
+                    if ( S_OK == events.transport.Exchange( { "notify", id, uri, sender, std::to_string( expires ) }, reply ) ) events.Deliver( uri, true );
                 } );
                 reply.clear();
                 if ( SUCCEEDED( events.transport.Exchange( { "events", events.cursor }, reply ) ) && reply.size() >= 3 )
@@ -158,6 +209,7 @@ DWORD WINAPI Events::Run( void *context )
                         events.transport.Exchange( { "complete", id, std::to_string( static_cast<UINT32>( result ) ) }, reply );
                     }
                 }
+                events.PollMailbox( mailbox, std::to_string( xuser_get_xuid( user ) ), std::to_string( config->titleId ) );
             }
             else { notifications.Close(); if ( hr == E_ACCESSDENIED ) events.Revoke(); }
             x_user_impl->XUserCloseHandle( user );
