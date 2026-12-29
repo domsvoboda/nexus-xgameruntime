@@ -505,6 +505,38 @@ static BOOL files_upload_visit( struct XGameSaveProvider *provider, const char *
     return SUCCEEDED( hr );
 }
 
+static HRESULT files_sign_in( IXThreadingImpl **threads, XUserHandle *user )
+{
+    XAsyncBlock async{};
+    HRESULT hr = QueryApiImpl( CLSID_XThreadingImpl, IID_IXThreadingImpl, ( void ** )threads );
+    if ( FAILED( hr ) || FAILED( hr = x_user_impl->XUserAddAsync( XUserAddOptions::AddDefaultUserSilently, &async ) ) ||
+         FAILED( hr = ( *threads )->XAsyncGetStatus( &async, TRUE ) ) ) return hr;
+    return x_user_impl->XUserAddResult( &async, user );
+}
+
+static HRESULT files_connect( XGameSaveProvider *provider, UINT64 xuid )
+{
+    provider->cloud = TRUE;
+    snprintf( provider->base, sizeof( provider->base ),
+              "https://titlestorage.xboxlive.com/connectedstorage/users/xuid(%I64u)/scids/%s", xuid, provider->scid );
+    HRESULT hr = GetSaveTransport( provider ).Authorization( provider->user, "http://xboxlive.com", &provider->auth );
+    if ( FAILED( hr ) ) return hr;
+    save_remote_lock gate( provider );
+    if ( FAILED( gate.status ) || !cloud_lock( provider ) )
+        return FAILED( gate.status ) ? gate.status : E_GS_CONTAINER_NOT_IN_SYNC;
+    provider->session_lock = TRUE;
+    return S_OK;
+}
+
+static HRESULT files_renew( XGameSaveProvider *provider )
+{
+    save_remote_lock gate( provider );
+    provider->locked = FALSE;
+    return SUCCEEDED( gate.status ) && cloud_lock( provider ) ? S_OK : E_GS_CONTAINER_NOT_IN_SYNC;
+}
+
+#include "NoCodePackage.h"
+
 /* rundll32 entry, private implementation export, never a public GDK API. Only
  * the mapping/parent/event handles cross the child boundary; no token files. */
 extern "C" void WINAPI XodusSaveFilesMonitor( HWND window, HINSTANCE instance, char *command, int show )
@@ -516,7 +548,6 @@ extern "C" void WINAPI XodusSaveFilesMonitor( HWND window, HINSTANCE instance, c
     struct XGameSaveProvider *provider = NULL;
     IXThreadingImpl *threads = NULL;
     XUserHandle user = NULL;
-    XAsyncBlock async = { 0 };
     HRESULT hr = E_INVALIDARG, com;
     WCHAR folderW[FILES_PATH];
     BOOL view_existed;
@@ -582,11 +613,7 @@ extern "C" void WINAPI XodusSaveFilesMonitor( HWND window, HINSTANCE instance, c
             hr = E_INVALIDARG;
             goto ready;
         }
-        if ( FAILED( hr = QueryApiImpl( CLSID_XThreadingImpl, IID_IXThreadingImpl, ( void ** )&threads ) ) ) goto ready;
-        if ( FAILED( hr = ( x_user_impl )->XUserAddAsync( XUserAddOptions::AddDefaultUserSilently, &async ) ) ||
-             FAILED( hr = ( threads )->XAsyncGetStatus( &async, TRUE ) ) ||
-             FAILED( hr = ( x_user_impl )->XUserAddResult( &async, &user ) ) )
-            goto ready;
+        if ( FAILED( hr = files_sign_in( &threads, &user ) ) ) goto ready;
         if ( xuser_get_xuid( user ) != ipc->xuid )
         {
             hr = ( HRESULT )0x80830002;
@@ -594,21 +621,7 @@ extern "C" void WINAPI XodusSaveFilesMonitor( HWND window, HINSTANCE instance, c
         }
         provider->user = user;
         user = NULL;
-        provider->cloud = TRUE;
-        snprintf( provider->base, sizeof( provider->base ),
-                  "https://titlestorage.xboxlive.com/connectedstorage/users/xuid(%I64u)/scids/%s", ipc->xuid,
-                  ipc->scid );
-        if ( FAILED( hr = GetSaveTransport( provider )
-                              .Authorization( provider->user, "http://xboxlive.com", &provider->auth ) ) )
-            goto ready;
-        {
-            /* User recovery is intentionally disabled here until the helper can
-             * revoke this prompt when its parent XAsync times out or cancels. */
-            save_remote_lock gate( provider );
-            if ( FAILED( gate.status ) || !cloud_lock( provider ) )
-            { hr = FAILED( gate.status ) ? gate.status : E_GS_CONTAINER_NOT_IN_SYNC; goto ready; }
-            provider->session_lock = TRUE;
-        }
+        if ( FAILED( hr = files_connect( provider, ipc->xuid ) ) ) goto ready;
     }
     if ( view_existed && FAILED( hr = files_import( provider, ipc->folder ) ) ) goto ready;
     if ( provider->cloud && FAILED( hr = cloud_sync( provider ) ) ) goto ready;
@@ -631,9 +644,7 @@ ready:
         {
             if ( provider->cloud )
             {
-                save_remote_lock gate( provider );
-                provider->locked = FALSE;
-                if ( FAILED( gate.status ) || !cloud_lock( provider ) )
+                if ( FAILED( files_renew( provider ) ) )
                 {
                     ipc->hr = E_GS_CONTAINER_NOT_IN_SYNC;
                     hr = ipc->hr;
