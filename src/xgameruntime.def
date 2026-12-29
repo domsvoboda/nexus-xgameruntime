@@ -9,5 +9,6 @@ EXPORTS
     UninitializeApiImpl
     XErrorReport
 XodusSaveFilesMonitor
+XodusLaunchSavePackage
 DllGetActivationFactory
 DllCanUnloadNow

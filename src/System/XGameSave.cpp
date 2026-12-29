@@ -27,6 +27,11 @@
 #include "User/XUser.h"
 #include "GameSave/LockConflictDialog.h"
 #include "../Runtime/Configuration.h"
+#include "../Runtime/NoCodeSave.h"
+#include <shlobj.h>
+#include <shellapi.h>
+#include <map>
+#include <memory>
 #include "../Runtime/PendingUploads.h"
 #include "../HttpClient.h"
 #include <cstdarg>
@@ -119,6 +124,7 @@ struct XGameSaveProvider
     BOOL cloud;
     BOOL locked;
     BOOL files;
+    BOOL no_code;
     BOOL session_lock;
     BOOL session_uploaded;
     /* Initial provider synchronization may ask the user to handle a lock held
@@ -949,7 +955,7 @@ static HRESULT save_refresh_authorization( struct XGameSaveProvider *provider )
 {
     char *auth = NULL;
     HRESULT hr;
-    if ( !provider->managed_auto || !provider->user ) return S_OK;
+    if ( !( provider->managed_auto || provider->no_code ) || !provider->user ) return S_OK;
     /* Serialize with the worker/delete paths. cloud_cs exists after the worker
      * starts; cold initialization is single-threaded before that point. */
     save_cs_lock cloud( provider->upload_thread ? &provider->cloud_cs : NULL );
@@ -1602,7 +1608,7 @@ static HRESULT cloud_upload_data( struct XGameSaveProvider *provider, struct con
         free_state( &current ); if ( FAILED( hr ) ) return hr;
     }
     if ( !cloud_lock( provider ) ) return E_FAIL;
-    if ( verify_baseline && provider->managed_auto )
+    if ( verify_baseline && ( provider->managed_auto || provider->no_code ) )
     {
         hr = save_verify_remote_baseline( provider, state );
         if ( FAILED( hr ) )
@@ -1684,6 +1690,18 @@ static HRESULT cloud_upload_data( struct XGameSaveProvider *provider, struct con
               encDisplay ? encDisplay : "" );
     free( enc );
     free( encDisplay );
+    // Renew after the atom PUT, then recheck the listing. Neither operation
+    // makes the following manifest PUT conditional on a service revision.
+    if ( provider->no_code )
+    {
+        bool held = provider->locked && provider->session_lock;
+        provider->locked = FALSE;
+        if ( !held || !cloud_lock( provider ) || FAILED( hr = save_verify_remote_baseline( provider, state ) ) )
+        {
+            free( json );
+            return FAILED( hr ) ? hr : E_GS_CONTAINER_NOT_IN_SYNC;
+        }
+    }
     hr = cloud_request( provider, "PUT", path, "Content-Type: application/json\r\n", json, strlen( json ), &status,
                         &buffer, &size );
     free( json );
@@ -2178,6 +2196,14 @@ list_again:
             goto done;
         }
         BOOL remoteChanged = !exists || strcmp( state.remote, remote[i].time ? remote[i].time : "" );
+        // A NoCode session starts with a new, empty provider cache. Initial
+        // reconciliation may only download, never publish or resolve conflicts.
+        if ( provider->no_code && ( exists || mode != SYNC_AUTO || !remote[i].time || !parse_iso_time( remote[i].time ) ) )
+        {
+            free_state( &state );
+            hr = E_GS_CONTAINER_NOT_IN_SYNC;
+            goto done;
+        }
         if ( exists && state.dirty && remoteChanged && mode == SYNC_AUTO )
         {
             /* Only an explicit choice with recovery copies can replace either
@@ -2209,7 +2235,7 @@ list_again:
 done:
     if ( remote )
     {
-        if ( SUCCEEDED( hr ) && !refresh )
+        if ( SUCCEEDED( hr ) && !refresh && !provider->no_code )
         {
             struct local_sync_context sync = { remote, S_OK };
             hr = enumerate_local( provider, sync_local_callback, &sync );
@@ -2223,7 +2249,7 @@ done:
         }
         free( remote );
     }
-    else if ( SUCCEEDED( hr ) )
+    else if ( SUCCEEDED( hr ) && !provider->no_code )
     {
         struct remote_container empty = { 0 };
         struct local_sync_context sync = { &empty, S_OK };
