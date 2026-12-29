@@ -2,12 +2,36 @@
 #include <gtest/gtest.h>
 #include "../../src/private.h"
 #include "../../src/Runtime/Configuration.h"
+#include "../../src/Runtime/NoCodeSave.h"
 #include "../../src/Runtime/TitleIdentityDiagnostics.h"
 #include <atomic>
 #include <fstream>
 #include <iterator>
 #include <thread>
 #include <vector>
+
+TEST( NexusConfiguration, NoCodeRequiresOneSafeSavedGamesRoot )
+{
+    nexus::NoCodeSave save;
+    const auto parse = [&]( std::string nodes ) {
+        nexus::GameConfiguration config;
+        const auto xml = "<Game><SaveGameStorage><SCID>48A00100-576A-4648-8221-E81929B50D6C</SCID>" +
+                         nodes + "</SaveGameStorage></Game>";
+        EXPECT_EQ( nexus::ParseXml( xml, config.game ), S_OK );
+        return nexus::GetNoCodeSave( config, save );
+    };
+    const std::string valid = "<NoCodePCRoot RelativeTo='SavedGames'>2K/BioShock Infinite</NoCodePCRoot>";
+    EXPECT_EQ( parse( valid ), S_OK );
+    EXPECT_EQ( save.relative, "2K\\BioShock Infinite" );
+    EXPECT_EQ( save.scid, "48A00100-576A-4648-8221-E81929B50D6C" );
+    EXPECT_EQ( parse( "" ), S_FALSE );
+    EXPECT_TRUE( save.relative.empty() && save.scid.empty() );
+    EXPECT_EQ( parse( valid + valid ), E_INVALIDARG );
+    EXPECT_EQ( parse( valid + "<SCID>other</SCID>" ), E_INVALIDARG );
+    EXPECT_EQ( parse( "<NoCodePCRoot RelativeTo='Other'>folder</NoCodePCRoot>" ), E_NOTIMPL );
+    for ( auto bad : { "../save", "C:/save", "dir//save", "dir\\NUL.txt", "dir/foo.", "dir/file:stream" } )
+        EXPECT_EQ( parse( std::string( "<NoCodePCRoot RelativeTo='SavedGames'>" ) + bad + "</NoCodePCRoot>" ), E_INVALIDARG );
+}
 
 TEST( NexusXml, CommentsCdataEntitiesAndUtf8 )
 {
