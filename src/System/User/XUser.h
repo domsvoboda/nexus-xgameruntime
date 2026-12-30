@@ -69,6 +69,7 @@ public:
     /* Signed in from the offline identity cache: no tokens exist, and token
      * requests report Microsoft as unreachable (User/OfflineIdentity.h). */
     bool offline{};
+    UINT64 accountEpoch{};
     XUser() : XUser( GetUserTransport() ) {}
     explicit XUser( UserTransport &transport ) : transport( transport )
     {

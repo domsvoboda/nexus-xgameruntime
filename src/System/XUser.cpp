@@ -1965,6 +1965,7 @@ HRESULT WINAPI XUserImpl::XUserGetMaxUsers( UINT32 *maxUsers )
 }
 
 static struct XUser *signed_in_user;
+static UINT64 signed_in_account_epoch;
 static SRWLOCK signed_in_section = SRWLOCK_INIT;
 static SRWLOCK identity_generation_section = SRWLOCK_INIT;
 static UINT64 identity_generation = 1;
@@ -2002,9 +2003,23 @@ BOOL xuser_current_account_binding( UINT64 *xuid, char store[17], char xbox[17] 
     return bound;
 }
 
+static bool same_signed_in_account( const struct XUser *current, const struct XUser *next ) noexcept
+{
+    return current && next && !current->cancelled && !next->cancelled && current->xuid &&
+           current->xuid == next->xuid && current->offline == next->offline &&
+           &current->transport == &next->transport &&
+           !strcmp( current->xbox_msa_id, next->xbox_msa_id ) &&
+           !strcmp( current->store_msa_id, next->store_msa_id );
+}
+
 static void set_signed_in_user( struct XUser *user )
 {
     AcquireSRWLockExclusive( &signed_in_section );
+    if ( !signed_in_account_epoch || !same_signed_in_account( signed_in_user, user ) )
+    {
+        if ( !++signed_in_account_epoch ) ++signed_in_account_epoch;
+    }
+    user->accountEpoch = signed_in_account_epoch;
     ( user )->AddRef();
     if ( signed_in_user )
     {
@@ -2027,7 +2042,10 @@ BOOL xuser_is_current_user( XUserHandle user )
 {
     BOOL current;
     AcquireSRWLockExclusive( &signed_in_section );
-    current = user && user == signed_in_user;
+    current = user && signed_in_user && !user->cancelled &&
+              ( user == signed_in_user ||
+                ( signed_in_account_epoch && user->accountEpoch == signed_in_account_epoch &&
+                  same_signed_in_account( signed_in_user, user ) ) );
     ReleaseSRWLockExclusive( &signed_in_section );
     return current;
 }
