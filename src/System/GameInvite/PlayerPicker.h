@@ -105,7 +105,7 @@ try
     if ( !picker->Prepare( prompt, count, players, initialCount, initial, minimum, maximum ) ) return E_INVALIDARG;
     if ( !BridgeAvailable() ) return E_NOTIMPL;
     const auto *config = nexus::GetGameConfiguration();
-    if ( !config || !config->titleId || !xuser_is_current_user( user ) ) return E_ACCESSDENIED;
+    if ( !config || !config->titleId || !xuser_is_current_account( user ) ) return E_ACCESSDENIED;
     picker->present[1] = NewId();
     if ( picker->present[1].empty() ) return E_FAIL;
     XUserHandle copy{};
@@ -115,7 +115,7 @@ try
     auto result = std::make_shared<std::vector<UINT64>>();
     return ScheduleDialog( async, false, [picker, held, title = config->titleId, result]( const std::atomic<bool> &canceled ) {
         return picker->Run( GetBridge(), xuser_get_xuid( held.get() ), title,
-                            [&] { return !canceled && xuser_is_current_user( held.get() ); }, *result );
+                            [&] { return !canceled && xuser_is_current_account( held.get() ); }, *result );
     }, result );
 }
 catch ( ... ) { return E_OUTOFMEMORY; }

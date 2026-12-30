@@ -93,7 +93,7 @@ static UINT64 Expiration( const std::string &value )
 }
 static HRESULT Authorization( XUserHandle user, const char *method, const std::string &url, const std::string &body, std::wstring &headers )
 {
-    if ( !user || !xuser_is_current_user( user ) ) return E_ACCESSDENIED;
+    if ( !user || !xuser_is_current_account( user ) ) return E_ACCESSDENIED;
     XTaskQueueHandle queue = nullptr;
     auto hr = x_threading_impl->XTaskQueueCreate( XTaskQueueDispatchMode::ThreadPool, XTaskQueueDispatchMode::ThreadPool, &queue );
     if ( FAILED( hr ) ) return hr;
@@ -104,7 +104,7 @@ static HRESULT Authorization( XUserHandle user, const char *method, const std::s
     if ( size > 65536 ) hr = E_INVALIDARG;
     std::vector<BYTE> buffer( SUCCEEDED( hr ) ? size : 0 ); XUserGetTokenAndSignatureData *result = nullptr;
     if ( SUCCEEDED( hr ) ) hr = x_user_impl->XUserGetTokenAndSignatureResult( &async, size, buffer.data(), &result, nullptr );
-    if ( SUCCEEDED( hr ) && result && result->token && result->signature && xuser_is_current_user( user ) )
+    if ( SUCCEEDED( hr ) && result && result->token && result->signature && xuser_is_current_account( user ) )
     {
         std::string value = std::string( "Authorization: " ) + result->token + "\r\nSignature: " + result->signature + "\r\n";
         hr = ToUtf16( value, headers );
@@ -146,7 +146,7 @@ public:
             if ( status != 200 && status != 201 && status != 204 ) return E_ACCESSDENIED;
             char chunk[4096]; DWORD received = 0;
             for ( ;; ) { if ( !WinHttpReadData( request.get(), chunk, sizeof( chunk ), &received ) ) return E_FAIL; if ( !received ) break; if ( reply.size() + received > 65536 ) return E_INVALIDARG; reply.append( chunk, received ); }
-            return xuser_is_current_user( user ) ? S_OK : E_ACCESSDENIED;
+            return xuser_is_current_account( user ) ? S_OK : E_ACCESSDENIED;
         }
         catch ( ... ) { return E_OUTOFMEMORY; }
     }
@@ -510,7 +510,7 @@ void Notifications::Close() noexcept
     state->reader.Stop(); state->connected = false; state->request.reset(); state->connection.reset(); state->session.reset();
     if ( state->user )
     {
-        if ( !state->endpoint.empty() && xuser_is_current_user( state->user ) ) { DWORD status; std::string response; GetNetwork().Request( state->user, "DELETE", "https://notify.xboxlive.com/system/notifications/endpoints/" + Encode( state->endpoint ), "", "1", status, response ); }
+        if ( !state->endpoint.empty() && xuser_is_current_account( state->user ) ) { DWORD status; std::string response; GetNetwork().Request( state->user, "DELETE", "https://notify.xboxlive.com/system/notifications/endpoints/" + Encode( state->endpoint ), "", "1", status, response ); }
         x_user_impl->XUserCloseHandle( state->user ); state->user = nullptr;
     }
     state->endpoint.clear(); state->frame.clear(); state->subscription = 0;

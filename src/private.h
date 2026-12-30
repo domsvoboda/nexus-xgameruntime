@@ -93,6 +93,7 @@ UINT64 xuser_get_xuid( XUserHandle user );
 BOOL xuser_current_account_binding( UINT64 *xuid, char store[17], char xbox[17] );
 UINT64 xuser_identity_generation( void );
 BOOL xuser_is_current_user( XUserHandle user );
+BOOL xuser_is_current_account( XUserHandle user );
 HRESULT xuser_device_authorization( XUserHandle user, const char *relyingParty, char **auth );
 HRESULT xuser_signed_request( XUserHandle user, const char *method, const char *url, const char *auth, const char *extraHeaders,
     const void *body, DWORD bodySize, DWORD *status, BYTE **buffer, SIZE_T *bufferSize );

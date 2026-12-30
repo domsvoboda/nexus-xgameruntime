@@ -982,6 +982,36 @@ TEST_F( NexusPrivilegeRefresh, ReplacementStopsInflightWorkAndShutdownStopsQueue
     EXPECT_EQ( nextTransport.rawCalls, 1u );
 }
 
+TEST_F( NexusPrivilegeRefresh, InvitationIdentityRequiresLiveSameAccountOnline )
+{
+    EXPECT_TRUE( xuser_is_current_account( user.get() ) );
+    EXPECT_FALSE( xuser_is_current_account( nullptr ) );
+
+    nextTransport.xid = nextTransport.claimXid = transport.xid;
+    nextTransport.privilegeText = "209";
+    ASSERT_NO_FATAL_FAILURE( SignIn( nextTransport, next ) );
+    EXPECT_FALSE( xuser_is_current_user( user.get() ) );
+    EXPECT_TRUE( xuser_is_current_account( user.get() ) );
+    EXPECT_TRUE( xuser_is_current_account( next.get() ) );
+
+    user->cancelled = true;
+    EXPECT_FALSE( xuser_is_current_account( user.get() ) );
+    user->cancelled = false;
+    EXPECT_TRUE( xuser_is_current_account( user.get() ) );
+
+    User invalid( new XUser( transport ) );
+    invalid->ref = 1;
+    invalid->initDone = 1;
+    invalid->initResult = E_ACCESSDENIED;
+    EXPECT_FALSE( xuser_is_current_account( invalid.get() ) );
+
+    nextTransport.xid = nextTransport.claimXid = "2234567890123456";
+    nextTransport.privilegeText = "209";
+    ASSERT_NO_FATAL_FAILURE( SignIn( nextTransport, next ) );
+    EXPECT_FALSE( xuser_is_current_account( user.get() ) );
+    EXPECT_TRUE( xuser_is_current_account( next.get() ) );
+}
+
 TEST( NexusAuthentication, StoreUserRequiresActualMatchingMsaMetadata )
 {
     Apartment apartment;
@@ -1817,6 +1847,48 @@ TEST( NexusOfflineIdentity, AStaleIdentityIsNotUsed )
     auto user = CreateUser( transport );
     EXPECT_EQ( user->SignInOffline( Unreachable ), Unreachable );
     EXPECT_EQ( user->xuid, 0u );
+}
+
+TEST( NexusOfflineIdentity, OfflinePriorHandleCannotAuthorizeOnlineInvitationIdentity )
+{
+    Apartment apartment;
+    SyntheticTransport transport;
+    OfflineLaunch launch( L"store" );
+    {
+        auto user = CreateUser( transport );
+        ASSERT_EQ( user->InitializeNetwork( XUserAddOptions::AddDefaultUserSilently ), S_OK );
+    }
+    ASSERT_TRUE( launch.Cached() );
+    transport.unreachable = true;
+    launch.Mode( L"use" );
+    auto offlineUser = CreateUser( transport );
+    ASSERT_EQ( offlineUser->SignInOffline( Unreachable ), S_OK );
+    offlineUser->initDone = 1;
+    offlineUser->initResult = S_OK;
+    ASSERT_TRUE( offlineUser->offline );
+    ASSERT_EQ( offlineUser->xuid, 1234567890123456ull );
+
+    SyntheticTransport onlineTransport;
+    XUserImpl api( onlineTransport );
+    IXThreadingImpl *threads = nullptr;
+    ASSERT_EQ(
+        QueryApiImpl( CLSID_XThreadingImpl, __uuidof( IXThreadingImpl ), reinterpret_cast<void **>( &threads ) ),
+        S_OK );
+    XAsyncBlock async{};
+    const auto start = api.XUserAddAsync( XUserAddOptions::AddDefaultUserSilently, &async );
+    const auto status = SUCCEEDED( start ) ? threads->XAsyncGetStatus( &async, TRUE ) : start;
+    threads->Release();
+    ASSERT_EQ( status, S_OK );
+    XUserHandle raw = nullptr;
+    ASSERT_EQ( api.XUserAddResult( &async, &raw ), S_OK );
+    User current( raw );
+    ASSERT_NE( current, nullptr );
+    ASSERT_TRUE( xuser_is_current_user( raw ) );
+    ASSERT_EQ( WaitForUserSignInWorkers( 5000 ), S_OK );
+
+    EXPECT_FALSE( xuser_is_current_account( offlineUser.get() ) );
+    EXPECT_TRUE( xuser_is_current_account( current.get() ) );
+    StopUserPrivilegeRefresh();
 }
 
 TEST( NexusAuthentication, EndpointPathsAcceptRelativeAndAbsoluteServiceMetadata )
