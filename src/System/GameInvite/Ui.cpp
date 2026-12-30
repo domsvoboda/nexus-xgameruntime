@@ -131,9 +131,9 @@ struct InviteRequest
     HRESULT Run( const std::atomic<bool> &canceled )
     {
         std::vector<std::string> reply;
-        auto hr = PickerHello( GetBridge(), xuser_get_xuid( user ), title, [&] { return !canceled && xuser_is_current_user( user ); } );
+        auto hr = PickerHello( GetBridge(), xuser_get_xuid( user ), title, [&] { return !canceled && xuser_is_current_account( user ); } );
         if ( FAILED( hr ) ) return hr;
-        if ( canceled || !xuser_is_current_user( user ) ) return E_ABORT;
+        if ( canceled || !xuser_is_current_account( user ) ) return E_ABORT;
         bool many = true;
         {
             auto request = session; request.insert( request.begin(), id ); request.insert( request.begin(), "present-many-v1" );
@@ -143,7 +143,7 @@ struct InviteRequest
             // single-user presentation, never a timeout, denial or failed send.
             if ( hr == E_NOTIMPL && reply.empty() )
             {
-                if ( canceled || !xuser_is_current_user( user ) ) return E_ABORT;
+                if ( canceled || !xuser_is_current_account( user ) ) return E_ABORT;
                 many = false;
                 request[0] = activity ? "present-activity" : "present";
                 hr = GetBridge().Exchange( request, reply );
@@ -154,7 +154,7 @@ struct InviteRequest
             const auto deadline = GetTickCount64() + 180000;
             for ( ;; )
             {
-                if ( canceled || !xuser_is_current_user( user ) || GetTickCount64() >= deadline ) { hr = E_ABORT; break; }
+                if ( canceled || !xuser_is_current_account( user ) || GetTickCount64() >= deadline ) { hr = E_ABORT; break; }
                 hr = GetBridge().Exchange( { many ? "selection-many-v1" : "selection", id }, reply );
                 if ( hr == E_PENDING ) { Sleep( 200 ); continue; }
                 if ( hr != S_OK && SUCCEEDED( hr ) ) hr = E_FAIL;
@@ -162,12 +162,12 @@ struct InviteRequest
                 {
                     InviteProgress progress;
                     if ( reply.size() != 1 ) hr = E_INVALIDARG;
-                    else if ( canceled || !xuser_is_current_user( user ) || GetTickCount64() >= deadline ) hr = E_ABORT;
+                    else if ( canceled || !xuser_is_current_account( user ) || GetTickCount64() >= deadline ) hr = E_ABORT;
                     else
                     {
                         const auto sendDeadline = GetTickCount64() + 180000;
                         hr = SendPickerSelection( GetNetwork(), user, xuser_get_xuid( user ), title, session, activity, many, reply[0],
-                            [&] { return !canceled && xuser_is_current_user( user ) && GetTickCount64() < sendDeadline; }, progress );
+                            [&] { return !canceled && xuser_is_current_account( user ) && GetTickCount64() < sendDeadline; }, progress );
                     }
                     if ( hr == E_PENDING ) hr = E_FAIL;
                     std::vector<std::string> complete{ many ? "complete-many-v1" : "complete", id, std::to_string( static_cast<UINT32>( hr ) ) };
@@ -189,7 +189,7 @@ struct InviteRequest
 static HRESULT StartRequest( XAsyncBlock *async, XUserHandle user, bool activity, std::vector<std::string> session )
 {
     if ( !BridgeAvailable() ) return E_NOTIMPL;
-    const auto *config = nexus::GetGameConfiguration(); if ( !config || !config->titleId || !xuser_is_current_user( user ) ) return E_ACCESSDENIED;
+    const auto *config = nexus::GetGameConfiguration(); if ( !config || !config->titleId || !xuser_is_current_account( user ) ) return E_ACCESSDENIED;
     try
     {
         auto request = std::make_shared<InviteRequest>(); request->activity = activity; request->title = config->titleId; request->session = std::move( session ); request->id = NewId();

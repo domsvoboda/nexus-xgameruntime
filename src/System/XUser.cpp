@@ -2032,6 +2032,25 @@ BOOL xuser_is_current_user( XUserHandle user )
     return current;
 }
 
+/* Titles may hold another supported XUser handle for the same signed-in
+ * account. Resolve the handle through the supported XUser API, then require
+ * the bound current account. An offline or cancelled handle cannot carry
+ * online invitations even when its cached identity has the same xuid. */
+BOOL xuser_is_current_account( XUserHandle user )
+{
+    UINT64 xuid = 0, current = 0;
+    char store[17] = { 0 }, xbox[17] = { 0 };
+    BOOL bound;
+
+    if ( !user ) return FALSE;
+    if ( FAILED( x_user_impl->XUserGetId( user, &xuid ) ) || !xuid ) return FALSE;
+    if ( user->offline || user->cancelled.load( std::memory_order_acquire ) ) return FALSE;
+    bound = xuser_current_account_binding( &current, store, xbox );
+    SecureZeroMemory( store, sizeof( store ) );
+    SecureZeroMemory( xbox, sizeof( xbox ) );
+    return bound && xuid == current;
+}
+
 static HRESULT find_signed_in_user( UINT64 xuid, UINT64 localId, XUserHandle *handle )
 {
     HRESULT hr = E_GAMEUSER_USER_NOT_FOUND;

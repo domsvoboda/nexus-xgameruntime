@@ -396,9 +396,19 @@ test('optional API families use actual C++ providers without fabricated availabi
 });
 
 test('invitations bind actual runtime user, service session and queued activation without protocol execution',()=>{
-    const network=read('src/System/GameInvite/Network.cpp'),events=read('src/System/GameInvite/Events.cpp'),ui=read('src/System/GameInvite/Ui.cpp');
+    const network=read('src/System/GameInvite/Network.cpp'),events=read('src/System/GameInvite/Events.cpp'),ui=read('src/System/GameInvite/Ui.cpp'),picker=read('src/System/GameInvite/PlayerPicker.h'),user=read('src/System/XUser.cpp');
     assert.match(network,/XUserGetTokenAndSignatureAsync/);
-    assert.match(network,/xuser_is_current_user/);
+    assert.match(network,/xuser_is_current_account/);
+    assert.match(ui,/xuser_is_current_account/);
+    assert.match(picker,/xuser_is_current_account/);
+    assert.doesNotMatch(network+ui+picker,/xuser_is_current_user/);
+    assert.match(user,/BOOL xuser_is_current_account\( XUserHandle user \)/);
+    assert.match(user,/XUserGetId\( user, &xuid \)/);
+    assert.match(user,/xuser_current_account_binding\( &current, store, xbox \)/);
+    assert.match(user,/user->offline \|\| user->cancelled/);
+    assert.match(user,/return bound && xuid == current;/);
+    assert.match(read('tests/Nexus/test_user.cpp'),/InvitationIdentityRequiresLiveSameAccountOnline/);
+    assert.match(read('tests/Nexus/test_user.cpp'),/OfflinePriorHandleCannotAuthorizeOnlineInvitationIdentity/);
     assert.match(network,/https:\/\/sessiondirectory\.xboxlive\.com\/handles/);
     assert.match(network,/activities\/query/);
     assert.match(network,/WinHttpWebSocketCompleteUpgrade/);
