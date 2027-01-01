@@ -138,7 +138,7 @@ static HRESULT audio_queue_event( IMMNotificationClient *client, EDataFlow flow,
                                   : XUserDefaultAudioEndpointKind::CommunicationCapture;
     AcquireSRWLockExclusive( &audio_lock );
     hr = r->removed || !r->token || !r->queue ? E_ABORT
-                                              : ( r->threading )->XTaskQueueDuplicateHandle( r->queue, &queue );
+                                              : nexus::CopyPrivateQueue( r->threading, r->queue, &queue );
     if ( SUCCEEDED( hr ) ) ( client )->AddRef();
     ReleaseSRWLockExclusive( &audio_lock );
     if ( FAILED( hr ) )
@@ -229,10 +229,7 @@ static HRESULT audio_register( XTaskQueueHandle queue, void *context,
     r->callback = callback;
     if ( FAILED( hr = QueryApiImpl( CLSID_XThreadingImpl, IID_IXThreadingImpl, ( void ** )&r->threading ) ) )
         goto failed;
-    hr = queue ? ( r->threading )->XTaskQueueDuplicateHandle( queue, &r->queue )
-         : ( r->threading )->XTaskQueueGetCurrentProcessTaskQueue( &r->queue )
-             ? S_OK
-             : HRESULT_FROM_WIN32( ERROR_NO_TASK_QUEUE );
+    hr = nexus::CopyPrivateQueue( r->threading, queue, &r->queue, HRESULT_FROM_WIN32( ERROR_NO_TASK_QUEUE ) );
     if ( FAILED( hr ) ) goto failed;
     r->ready = CreateEventW( NULL, TRUE, FALSE, NULL );
     r->stop = CreateEventW( NULL, TRUE, FALSE, NULL );

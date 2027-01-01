@@ -60,13 +60,15 @@ test('content discovery prefers the deployed destination coordinate and validate
     const content=read('src/System/Package/Content.h'),mount=read('src/System/Package/Mount.h'),chunks=read('src/System/Package/Chunks.h');
     assert.match(content,/A downloaded tree can be deployed at its declared destination or still hold/);
     assert.match(content,/enum content_layout_coordinate[\s\S]*CONTENT_LAYOUT_SOURCE = 0[\s\S]*CONTENT_LAYOUT_DESTINATION = 1/);
-    const declared=content.indexOf('content_layout_declarations( node, 0, &declared )');
-    const destination=content.indexOf('CONTENT_LAYOUT_DESTINATION ) && visited');
-    const source=content.indexOf('CONTENT_LAYOUT_SOURCE ) && visited');
-    const extracted=content.indexOf('CONTENT_LAYOUT_EXTRACTED ) && visited');
+    const declared=content.indexOf('content_layout_declarations( node, 0, &declared, limit )');
+    const destination=content.indexOf('CONTENT_LAYOUT_DESTINATION, limit ) && visited');
+    const source=content.indexOf('CONTENT_LAYOUT_SOURCE, limit ) && visited');
+    const extracted=content.indexOf('CONTENT_LAYOUT_EXTRACTED, limit ) && visited');
     assert.ok(declared>0&&declared<destination&&destination<source&&source<extracted);
     assert.match(content,/content_package_relative/);
-    assert.match(content,/content_layout_coordinate\( package->path, root->children, &coordinate, &groups \) && groups/);
+    assert.match(content,/content_layout_coordinate\( package->path, root->children, &coordinate, &groups,\s+package->content \? 256 : CONTENT_GAME_GROUPS_MAX \) && groups/);
+    assert.match(content,/#define CONTENT_GAME_GROUPS_MAX 65536/);
+    assert.equal(content.match(/\+\+\*groups > limit/g)?.length,2);
     assert.ok(content.includes("if ( !*p || *p == '/' || *p == '\\\\' || strchr( p, ':' ) ) return FALSE;"));
     assert.ok(content.includes("if ( text[length - 1] == '.' || text[length - 1] == ' ' ) return FALSE;"));
     assert.ok(content.includes(`c == ':' || c == '*' || c == '?' || c == '"' || c == '<' || c == '>' || c == '|'`));
@@ -90,7 +92,8 @@ test('incomplete hints reorder live checks only after validating all declaration
     assert.match(source,/chunks_inspect_group\( snapshot, index \)/);
     assert.match(monitor,/if \( delay > 5000 \) delay = 5000/);
     assert.match(monitor,/monitor->unchanged = 0/);
-    assert.match(monitor,/monitor->unchanged < 3/);
+    assert.match(monitor,/monitor->unchanged < 12/);
+    assert.match(monitor,/!monitor->closed && monitor->interval && !monitor->refresh_pending/);
     assert.match(read('scripts/test-component.mjs'),/repeated-incomplete-file-opens/);
     for(const label of ['unchanged-missing-refresh','restoration-rechecks-other-files','missing-hint-does-not-hide-invalid-layout','changed-layout-drops-old-blocker'])
         assert.ok(read('tests/Nexus/package-selection-probe.c').includes('"'+label+'"'));
@@ -216,7 +219,7 @@ test('file saves retain all ABI assertions and load their actual C++ helper DLL'
     const checks=[...source.matchAll(/\bCHECK\(\s*"([^"\n]+)"/g)].map(m=>m[1]);
     assert.deepEqual(checks.filter(x=>!lock.addedChecks.includes(x)),lock.originalChecks);
     assert.deepEqual(checks.filter(x=>lock.addedChecks.includes(x)).sort(),[...lock.addedChecks].sort());
-    assert.equal(lock.originalNativeChecks,21); assert.equal(lock.requiredNativeChecks,26);
+    assert.equal(lock.originalNativeChecks,21); assert.equal(lock.requiredNativeChecks,30);
     assert.match(source,/GetProcAddress\( dll, "InitializeApiImplEx2" \)/);
     assert.match(source,/System\/User\/XUser\.h/);
     assert.doesNotMatch(source,/IUserVtbl|struct test_user|userprovider\.h/);
@@ -311,9 +314,17 @@ test('versioned private COM declarations must not collapse independent C++ virtu
 test('reviewed raw package probes remain independent and child DLL staging is prefix-local',()=>{
     const lock=JSON.parse(read('tests/Nexus/package-contracts.lock.json'));
     assert.equal(Object.keys(lock.originalProbes).length,5);
-    assert.deepEqual(Object.keys(lock.reviewedProbeUpdates),['package-legacy-probe.c','package-chunks-probe.c']);
+    assert.deepEqual(Object.keys(lock.reviewedProbeUpdates),['package-legacy-probe.c','package-chunks-probe.c','package-monitors-probe.c','package-progress-bytes-probe.c']);
     assert.match(lock.reviewedProbeUpdates['package-legacy-probe.c'].reason,/all inherited slots/);
     assert.match(lock.reviewedProbeUpdates['package-chunks-probe.c'].reason,/8 MiB/);
+    for (const name of ['package-monitors-probe.c','package-progress-bytes-probe.c']) {
+        assert.match(lock.reviewedProbeUpdates[name].reason,/xpackageupdateinstallationmonitor/);
+        const probe=read('tests/Nexus/'+name);
+        assert.match(probe,/"unchanged-(?:update|refresh)",\s*!IXPackageImpl4_XPackageUpdateInstallationMonitor/);
+        assert.match(probe,/"(?:refresh-missing|invalid-refresh-clears-ready)",\s*IXPackageImpl4_XPackageUpdateInstallationMonitor/);
+    }
+    const monitor=read('tests/Nexus/package-monitors-probe.c');
+    for (const label of ['automatic-loss','automatic-recovery','completed-no-duplicate','closing-still-pending']) assert.ok(monitor.includes('"'+label+'"'));
     const chunks=read('tests/Nexus/package-chunks-probe.c');
     assert.match(chunks,/layout_limit = 8u \* 1024 \* 1024/);
     assert.match(chunks,/malloc\(layout_limit \+ 2\)/);
@@ -375,11 +386,20 @@ test('public Store URL regressions capture exact paths without sending requests 
     assert.match(source,/strcmp\( challenge, nonce \)/);
 });
 
-test('relaunch and async-provider contracts remain byte-identical and account-free',()=>{
+test('pin both the original account-free probes and the one-shot result extensions',()=>{
     const lock=JSON.parse(read('tests/Nexus/provider-contracts.lock.json'));
     assert.equal(Object.keys(lock.originalProbes).length,2);
-    for(const [name,expected]of Object.entries(lock.originalProbes))
-        assert.equal(crypto.createHash('sha256').update(read('tests/Nexus/'+name)).digest('hex'),expected,name);
+    const digest=source=>crypto.createHash('sha256').update(source).digest('hex');
+    for(const [name,expected]of Object.entries(lock.originalProbes)) {
+        let source=read('tests/Nexus/'+name);
+        if(name==='async-provider-contract-probe.c') {
+            assert.equal(digest(source),lock.oneShotProbe,name);
+            const extension=/^        \/\* BEGIN one-shot result:.*?\n[\s\S]*?^        \/\* END one-shot result \*\/\n/gm;
+            assert.equal(source.match(extension)?.length,2);
+            source=source.replace(extension,'');
+        }
+        assert.equal(digest(source),expected,name);
+    }
     assert.match(read('tests/Nexus/game-relaunch-probe.c'),/Never calls XUserAdd/);
 });
 

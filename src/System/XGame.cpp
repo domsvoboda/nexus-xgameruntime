@@ -24,18 +24,14 @@
 #include <wchar.h>
 #include "XGame.h"
 #include "../Runtime/Configuration.h"
-static UINT32 GetConfiguredTitleId()
-{
-    auto config = nexus::GetGameConfiguration();
-    return config ? config->titleId : 0;
-}
 
 HRESULT WINAPI XGameImpl::XGameGetXboxTitleId( UINT32 *out )
 {
-    ( void )0;
     if ( !out ) return E_POINTER;
-    if ( !( *out = GetConfiguredTitleId() ) ) return E_GAME_MISSING_GAME_CONFIG;
-    return S_OK;
+    auto config = nexus::GetGameConfiguration();
+    *out = config ? config->titleId : 0;
+    if ( !config ) return E_GAME_MISSING_GAME_CONFIG;
+    return *out ? S_OK : HRESULT_FROM_WIN32( ERROR_NOT_FOUND );
 }
 
 static void TraceLaunchPath( const WCHAR *executable ) noexcept

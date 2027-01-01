@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: LGPL-2.1-or-later */
 #include <memory>
 #include <string>
+#include <string_view>
 #include <vector>
 
 /* Exclude follows the launcher/layout rule: a relative component pattern with
@@ -11,7 +12,7 @@ static BOOL content_same_char( WCHAR a, WCHAR b )
     return CompareStringOrdinal( &a, 1, &b, 1, TRUE ) == CSTR_EQUAL;
 }
 
-static BOOL content_pattern( const std::wstring &pattern, const std::wstring &value )
+static BOOL content_pattern( std::wstring_view pattern, std::wstring_view value )
 {
     SIZE_T p = 0, v = 0, star = std::wstring::npos, retry = 0;
     while ( v < value.size() )
@@ -75,6 +76,33 @@ static BOOL content_exclude_parts( const char *text, std::vector<std::wstring> &
      * the launcher layoutParts result. That means no exclusions, not an error. */
     return TRUE;
 }
+
+/* Include has a literal, normalized prefix. Match its components once so
+ * discovery, chunk snapshots and projection all filter the same leaves. */
+static HRESULT content_exclusion_leaf( xmlNodePtr node, const char *prefix, std::wstring &leaf ) try
+{
+    leaf.clear();
+    if ( !xmlHasProp( node, BAD_CAST "Exclude" ) ) return S_OK;
+    std::unique_ptr<xmlChar, xmlFreeFunc> exclude( xmlGetProp( node, BAD_CAST "Exclude" ), xmlFree );
+    if ( !exclude ) return E_OUTOFMEMORY;
+    if ( !*exclude ) return S_OK;
+    std::vector<std::wstring> parts;
+    if ( !content_exclude_parts( reinterpret_cast<const char *>( exclude.get() ), parts ) ) return E_INVALIDARG;
+    WCHAR wide[MAX_PATH];
+    if ( !MultiByteToWideChar( CP_UTF8, MB_ERR_INVALID_CHARS, prefix, -1, wide, MAX_PATH ) ) return E_INVALIDARG;
+    std::wstring_view path( wide );
+    size_t i = 0;
+    while ( !path.empty() )
+    {
+        const auto end = path.find( L'\\' );
+        if ( i >= parts.size() || !content_pattern( parts[i++], path.substr( 0, end ) ) ) return S_OK;
+        if ( end == path.npos ) break;
+        path.remove_prefix( end + 1 );
+    }
+    if ( parts.size() == i + 1 ) leaf = std::move( parts[i] );
+    return S_OK;
+}
+catch ( const std::bad_alloc & ) { return E_OUTOFMEMORY; }
 
 /* Only these two shell-resource declarations may be empty. A missing
  * destination denotes the root for this predicate, not the source folder. */

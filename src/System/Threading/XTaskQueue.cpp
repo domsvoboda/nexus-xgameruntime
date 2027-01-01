@@ -2059,7 +2059,7 @@ bool XTaskQueueGetCurrentProcessTaskQueueWithOptions(
 ) {
     if (!queue) return false;
     *queue = nullptr;
-    std::lock_guard<std::mutex> processGuard(ProcessGlobals::g_processQueueLock);
+    std::unique_lock<std::mutex> processGuard(ProcessGlobals::g_processQueueLock);
 
     XTaskQueueHandle processQueue = ProcessGlobals::g_processQueue;
     if (processQueue == ProcessGlobals::g_invalidQueueHandle)
@@ -2092,10 +2092,15 @@ bool XTaskQueueGetCurrentProcessTaskQueueWithOptions(
         processQueue = nullptr;
     }
 
-    if (processQueue != nullptr)
-    {
-        XTaskQueueDuplicateHandleWithOptions(processQueue, options, queue);
-    }
+    // Pin the selected implementation before another thread replaces the
+    // process queue. Publishing a unique token may reenter this getter.
+    auto selected = GetQueue(processQueue);
+    processGuard.unlock();
+    if (!selected) return false;
+    if (USE_UNIQUE_HANDLES && options != XTaskQueueDuplicateOptions::Reference)
+        CreateTaskQueueHandle(selected.get(), queue);
+    else
+        nexus::reference_queue_handle(selected.get(), queue);
 
     TRACE("created new handle %p\n", *queue);
 
@@ -2115,6 +2120,7 @@ void XTaskQueueSetCurrentProcessTaskQueue(
 
     if (queue != nullptr)
     {
+        nexus::PrivateQueueAllocation scope;
         FAIL_FAST_IF_FAILED(XTaskQueueDuplicateHandle(queue, &newQueue));
     }
 

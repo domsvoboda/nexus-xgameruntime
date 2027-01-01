@@ -27,7 +27,9 @@
 
 #include "Package/Content.h"
 #include "Package/Chunks.h"
+#include "Package/Features.h"
 #include "Package/Monitors.h"
+#include "Threading/AsyncIdentity.h"
 #include "Package/InstalledEvents.h"
 #include "Package/Mount.h"
 
@@ -92,8 +94,19 @@ static HRESULT package_identifier( char *buffer, SIZE_T bufferSize )
 
 HRESULT WINAPI XPackageImpl::XPackageGetCurrentProcessPackageIdentifier( SIZE_T bufferSize, char *buffer )
 {
-    if ( !buffer || !bufferSize ) return E_INVALIDARG;
-    return package_identifier( buffer, bufferSize );
+    if ( !buffer ) return E_INVALIDARG;
+    if ( !bufferSize ) return E_NOT_SUFFICIENT_BUFFER;
+    if ( bufferSize >= 33 ) return package_identifier( buffer, bufferSize );
+    // Resolve first. A short public buffer must not receive a partial ID or
+    // turn a missing layout into a successful query. Internal lookups stay strict.
+    char id[33];
+    HRESULT hr = package_identifier( id, sizeof( id ) );
+    if ( FAILED( hr ) ) return hr;
+    const SIZE_T length = strlen( id );
+    if ( bufferSize == length ) return E_NOT_SUFFICIENT_BUFFER;
+    if ( bufferSize < length ) buffer[0] = 0;
+    else memcpy( buffer, id, length + 1 );
+    return S_OK;
 }
 
 BOOLEAN WINAPI XPackageImpl::XPackageIsPackagedProcess()
@@ -141,13 +154,12 @@ void WINAPI XPackageImpl::XPackageGetInstallationProgress( XPackageInstallationM
 BOOLEAN WINAPI XPackageImpl::XPackageUpdateInstallationMonitor( XPackageInstallationMonitorHandle installationMonitor )
 {
     struct installation_monitor *impl = installation_acquire( installationMonitor );
-    HRESULT hr;
     if ( !impl ) return FALSE;
-    hr = installation_refresh( impl );
+    const BOOLEAN changed = installation_refresh( impl );
     installation_notify( impl );
     installation_schedule( impl );
     installation_release( impl );
-    return SUCCEEDED( hr );
+    return changed;
 }
 
 HRESULT WINAPI XPackageImpl::XPackageRegisterInstallationProgressChanged(
@@ -170,25 +182,29 @@ HRESULT WINAPI XPackageImpl::XPackageGetUserLocale( SIZE_T localeSize, char *loc
     DWORD length;
     INT converted;
 
-    if ( !locale || !localeSize ) return E_INVALIDARG;
+    if ( !locale ) return E_INVALIDARG;
+    if ( !localeSize ) return E_NOT_SUFFICIENT_BUFFER;
 
     /* The launcher selects a locale declared by the installed package. */
     length = GetEnvironmentVariableA( "XODUS_PACKAGE_LOCALE", requested, sizeof( requested ) );
     if ( length >= sizeof( requested ) ) return HRESULT_FROM_WIN32( ERROR_INSUFFICIENT_BUFFER );
-    if ( length )
+    if ( !length )
     {
-        if ( length + 1 > localeSize ) return HRESULT_FROM_WIN32( ERROR_INSUFFICIENT_BUFFER );
-        memcpy( locale, requested, length + 1 );
+        if ( !GetUserDefaultLocaleName( user_locale, ARRAY_SIZE( user_locale ) ) )
+            return HRESULT_FROM_WIN32( GetLastError() );
+        converted = WideCharToMultiByte( CP_UTF8, 0, user_locale, -1, requested, sizeof( requested ), NULL, NULL );
+        if ( !converted ) return HRESULT_FROM_WIN32( GetLastError() );
+        length = converted - 1;
+    }
+    // Desktop XGR returns an empty string when the text itself cannot fit.
+    // A buffer fitting just the text but not the terminator is a different case.
+    if ( localeSize < length )
+    {
+        locale[0] = 0;
         return S_OK;
     }
-
-    if ( !GetUserDefaultLocaleName( user_locale, ARRAY_SIZE( user_locale ) ) )
-        return HRESULT_FROM_WIN32( GetLastError() );
-    converted = WideCharToMultiByte( CP_UTF8, 0, user_locale, -1, NULL, 0, NULL, NULL );
-    if ( !converted ) return HRESULT_FROM_WIN32( GetLastError() );
-    if ( ( SIZE_T )converted > localeSize ) return HRESULT_FROM_WIN32( ERROR_INSUFFICIENT_BUFFER );
-    if ( !WideCharToMultiByte( CP_UTF8, 0, user_locale, -1, locale, converted, NULL, NULL ) )
-        return HRESULT_FROM_WIN32( GetLastError() );
+    if ( localeSize == length ) return E_NOT_SUFFICIENT_BUFFER;
+    memcpy( locale, requested, length + 1 );
     return S_OK;
 }
 
@@ -198,8 +214,26 @@ HRESULT WINAPI XPackageImpl::XPackageFindChunkAvailability( const char *packageI
                                                             XPackageChunkSelector *selectors,
                                                             XPackageChunkAvailability *availability )
 {
-    if ( !availability ) return E_INVALIDARG;
-    *availability = XPackageChunkAvailability::Ready;
+    if ( !availability || !packageIdentifier || selectorCount > CHUNKS_MAX || ( selectorCount && !selectors ) )
+        return E_INVALIDARG;
+    *availability = XPackageChunkAvailability::Unavailable;
+    XPackageChunkSelector single{};
+    char identifier[33];
+    if ( selectorCount == 1 && selectors && packageIdentifier )
+    {
+        /* Preserve the legacy probe for titles passing an opaque selector.
+         * Do not inspect even its type until the bounded read succeeds. */
+        const DWORD saved = GetLastError();
+        SIZE_T bytes;
+        bool readable = ReadProcessMemory( GetCurrentProcess(), selectors, &single, sizeof( single ), &bytes ) &&
+                        bytes == sizeof( single ) &&
+                        ReadProcessMemory( GetCurrentProcess(), packageIdentifier, identifier, sizeof( identifier ), &bytes ) &&
+                        bytes == sizeof( identifier ) && !identifier[32];
+        SetLastError( saved );
+        if ( !readable ) return E_INVALIDARG;
+        selectors = &single;
+        packageIdentifier = identifier;
+    }
     if ( selectorCount && selectorCount <= CHUNKS_MAX && selectors &&
          chunk_alias_bound_package( packageIdentifier ) &&
          std::any_of( selectors, selectors + selectorCount,
@@ -228,32 +262,43 @@ HRESULT WINAPI XPackageImpl::XPackageFindChunkAvailability( const char *packageI
             chunks_free( snapshot );
         }
     }
-    else if ( selectorCount == 1 && selectors && packageIdentifier )
+    else if ( selectorCount != 1 || selectors[0].type != XPackageChunkSelectorType::Chunk )
+    {
+        installation_monitor *selection;
+        HRESULT hr = installation_prepare( packageIdentifier, selectorCount, selectors, 0, &selection );
+        if ( FAILED( hr ) ) return hr;
+        XPackageInstallationProgress progress{};
+        selection->require_payload = !selectorCount;
+        hr = installation_snapshot( selection, &progress );
+        installation_release( selection );
+        if ( FAILED( hr ) ) return hr;
+        *availability = progress.completed ? XPackageChunkAvailability::Ready : XPackageChunkAvailability::Unavailable;
+    }
+    else
     {
         const DWORD last_error = GetLastError();
-        XPackageChunkSelector selector{};
-        SIZE_T bytes = 0;
-        char identifier[33];
-        if ( ReadProcessMemory( GetCurrentProcess(), selectors, &selector, sizeof( selector ), &bytes ) &&
-             bytes == sizeof( selector ) && selector.type == XPackageChunkSelectorType::Chunk &&
-             ReadProcessMemory( GetCurrentProcess(), packageIdentifier, identifier, sizeof( identifier ), &bytes ) &&
-             bytes == sizeof( identifier ) && !identifier[32] )
+        struct chunk_snapshot *snapshot = nullptr;
+        const HRESULT hr = chunks_load( identifier, FALSE, &snapshot, 1, &single );
+        if ( SUCCEEDED( hr ) )
         {
-            struct chunk_snapshot *snapshot = nullptr;
-            if ( SUCCEEDED( chunks_load( identifier, FALSE, &snapshot, 1, &selector ) ) )
+            /* The legacy single-ID probe accepts a placeholder only for the
+             * running title, never on a failed load or for a discovered package. */
+            char current[33];
+            if ( !snapshot->count && !snapshot->numeric_projection_bound &&
+                 SUCCEEDED( package_identifier( current, sizeof( current ) ) ) && !stricmp( identifier, current ) )
+                *availability = snapshot->registration;
+            if ( snapshot->count && !snapshot->numeric_projection_bound )
             {
                 const auto *begin = snapshot->chunks;
                 const auto *end = begin + snapshot->count;
-                /* Empty or registration-only metadata does not establish a numeric inventory. */
-                if ( snapshot->count && !snapshot->numeric_projection_bound &&
-                     std::none_of( begin, end, [&]( const installed_chunk &entry ) {
-                         return entry.id == selector.chunkId;
-                     } ) )
-                    *availability = XPackageChunkAvailability::Unavailable;
-                chunks_free( snapshot );
+                const auto *chunk = std::find_if( begin, end, [&]( const installed_chunk &entry ) { return entry.id == single.chunkId; } );
+                *availability = chunk == end ? XPackageChunkAvailability::Unavailable :
+                                std::max( snapshot->registration, chunk->availability );
             }
+            chunks_free( snapshot );
         }
         SetLastError( last_error );
+        return hr;
     }
     return S_OK;
 }
@@ -276,12 +321,7 @@ static HRESULT installed_chunk_package( const char *identifier )
     WCHAR path[MAX_PATH], file[MAX_PATH], *sep;
     char store[13];
     HRESULT hr;
-    UINT i;
-
-    if ( !identifier || strlen( identifier ) != 32 ) return E_INVALIDARG;
-    for ( i = 0; i < 32; i++ )
-        if ( !( ( identifier[i] >= '0' && identifier[i] <= '9' ) || ( identifier[i] >= 'a' && identifier[i] <= 'f' ) ) )
-            return E_INVALIDARG;
+    if ( !chunks_identifier( identifier ) ) return E_INVALIDARG;
 
     hr = xpackage_query_content_store( identifier, sizeof( store ), store );
     if ( hr != E_GAMEPACKAGE_NO_PACKAGE_IDENTIFIER ) return hr;
@@ -298,7 +338,7 @@ static HRESULT installed_chunk_package( const char *identifier )
         {
             if ( content_load( path, package ) && !package->content && !strcmp( current.identity, package->identity ) &&
                  !strcmp( current.publisher, package->publisher_id ) && !strcmp( current.store, package->store ) &&
-                 content_load_layout( package ) && !strcmp( identifier, package->identifier ) )
+                 content_load_layout( package ) && !stricmp( identifier, package->identifier ) )
                 hr = S_OK;
             break;
         }
@@ -306,7 +346,9 @@ static HRESULT installed_chunk_package( const char *identifier )
         *sep = 0;
     }
     free( package );
-    return hr;
+    /* Discovery already validated the other game's identity and payload.
+     * Do not turn publisher scope into a content or license lookup. */
+    return hr == E_GAMEPACKAGE_NO_PACKAGE_IDENTIFIER ? chunks_resolve( identifier, path, nullptr, true ) : hr;
 }
 
 HRESULT WINAPI XPackageImpl::XPackageChangeChunkInstallOrder( const char *packageIdentifier, UINT32 selectorCount,
@@ -342,7 +384,51 @@ HRESULT WINAPI XPackageImpl::XPackageInstallChunks( const char *packageIdentifie
                                                     XPackageInstallationMonitorHandle *installationMonitor )
 {
 
-    return E_NOTIMPL;
+    return installation_create( packageIdentifier, selectorCount, selectors, minimumUpdateIntervalMs, queue,
+                                installationMonitor, true );
+}
+
+static const char install_chunks_identity{};
+struct install_chunks_async
+{
+    installation_monitor *selection{};
+    XPackageInstallationMonitorHandle monitor{};
+    LONG canceled{};
+};
+
+static HRESULT WINAPI install_chunks_provider( XAsyncOp op, const XAsyncProviderData *data )
+{
+    auto context = static_cast<install_chunks_async *>( data->context );
+    switch ( op )
+    {
+    case XAsyncOp::Begin:
+        return x_threading_impl->XAsyncSchedule( data->async, 0 );
+    case XAsyncOp::DoWork:
+    {
+        if ( InterlockedCompareExchange( &context->canceled, 0, 0 ) ) return E_ABORT;
+        HRESULT hr = installation_start( context->selection, data->async->queue, &context->monitor, true );
+        context->selection = nullptr;
+        if ( InterlockedCompareExchange( &context->canceled, 0, 0 ) ) return E_ABORT;
+        if ( FAILED( hr ) ) return hr;
+        x_threading_impl->XAsyncComplete( data->async, S_OK, sizeof( context->monitor ) );
+        return E_PENDING;
+    }
+    case XAsyncOp::Cancel:
+        InterlockedExchange( &context->canceled, TRUE );
+        return S_OK;
+    case XAsyncOp::GetResult:
+        if ( !context->monitor || !data->buffer || data->bufferSize < sizeof( context->monitor ) ) return E_INVALIDARG;
+        memcpy( data->buffer, &context->monitor, sizeof( context->monitor ) );
+        context->monitor = nullptr;
+        return S_OK;
+    case XAsyncOp::Cleanup:
+        if ( context->selection ) installation_release( context->selection );
+        if ( context->monitor ) installation_close( context->monitor );
+        delete context;
+        return S_OK;
+    default:
+        return E_NOTIMPL;
+    }
 }
 
 HRESULT WINAPI XPackageImpl::XPackageInstallChunksAsync( const char *packageIdentifier, UINT32 selectorCount,
@@ -351,14 +437,31 @@ HRESULT WINAPI XPackageImpl::XPackageInstallChunksAsync( const char *packageIden
                                                          BOOLEAN suppressUserConfirmation, XAsyncBlock *asyncBlock )
 {
 
-    return E_NOTIMPL;
+    if ( !asyncBlock ) return E_INVALIDARG;
+    auto context = new ( std::nothrow ) install_chunks_async;
+    if ( !context ) return E_OUTOFMEMORY;
+    HRESULT hr = installation_prepare( packageIdentifier, selectorCount, selectors, minimumUpdateIntervalMs, &context->selection );
+    if ( SUCCEEDED( hr ) )
+        hr = x_threading_impl->XAsyncBegin( asyncBlock, context, &install_chunks_identity, "XPackageInstallChunksAsync",
+                                           install_chunks_provider );
+    if ( FAILED( hr ) )
+    {
+        if ( context->selection ) installation_release( context->selection );
+        delete context;
+    }
+    return hr;
 }
 
 HRESULT WINAPI XPackageImpl::XPackageInstallChunksResult( XAsyncBlock *asyncBlock,
                                                           XPackageInstallationMonitorHandle *installationMonitor )
 {
 
-    return E_NOTIMPL;
+    if ( !installationMonitor ) return E_INVALIDARG;
+    *installationMonitor = nullptr;
+    HRESULT hr = nexus::GetAsyncStatusForIdentity( asyncBlock, &install_chunks_identity );
+    if ( FAILED( hr ) ) return hr;
+    return x_threading_impl->XAsyncGetResult( asyncBlock, &install_chunks_identity, sizeof( *installationMonitor ),
+                                              installationMonitor, nullptr );
 }
 
 HRESULT WINAPI XPackageImpl::XPackageEstimateDownloadSize( const char *packageIdentifier, UINT32 selectorCount,
@@ -366,13 +469,38 @@ HRESULT WINAPI XPackageImpl::XPackageEstimateDownloadSize( const char *packageId
                                                            BOOLEAN *shouldPresentUserConfirmation )
 {
 
-    return E_NOTIMPL;
+    if ( !downloadSize ) return E_INVALIDARG;
+    installation_monitor *selection;
+    HRESULT hr = installation_prepare( packageIdentifier, selectorCount, selectors, 0, &selection );
+    if ( FAILED( hr ) ) return hr;
+    selection->require_payload = TRUE;
+    XPackageInstallationProgress progress{};
+    hr = installation_snapshot( selection, &progress );
+    // An unresolved package cannot give meaning to a single numeric chunk.
+    // Keep the installed-layout path and named selectors independent.
+    if ( hr == E_GAMEPACKAGE_NO_PACKAGE_IDENTIFIER && selection->count == 1 &&
+         selection->selectors[0].type == XPackageChunkSelectorType::Chunk ) hr = E_INVALIDARG;
+    installation_release( selection );
+    if ( FAILED( hr ) ) return hr;
+    if ( !progress.completed ) return E_NOTIMPL;
+    *downloadSize = 0;
+    if ( shouldPresentUserConfirmation ) *shouldPresentUserConfirmation = FALSE;
+    return S_OK;
 }
 
 HRESULT WINAPI XPackageImpl::XPackageUninstallChunks( const char *packageIdentifier, UINT32 selectorCount,
                                                       XPackageChunkSelector *selectors )
 {
-
+    /* Integer IDs alone are explicitly invalid for removal. No local file
+     * deletion can substitute for the installer's required-chunk policy. */
+    if ( !selectorCount ) return E_INVALIDARG;
+    installation_monitor *selection;
+    HRESULT hr = installation_prepare( packageIdentifier, selectorCount, selectors, 0, &selection );
+    if ( FAILED( hr ) ) return hr;
+    bool numeric = std::all_of( selection->selectors, selection->selectors + selection->count,
+        []( const XPackageChunkSelector &s ) { return s.type == XPackageChunkSelectorType::Chunk; } );
+    installation_release( selection );
+    if ( numeric ) return E_INVALIDARG;
     return E_NOTIMPL;
 }
 
@@ -541,6 +669,8 @@ static HRESULT enumerate_current_package( XPackageKind kind, XPackageEnumeration
     details.publisher = package_fields.publisher[0] ? package_fields.publisher : NULL;
     details.storeId = package_fields.storeId[0] ? package_fields.storeId : NULL;
     details.titleID = package_fields.titleID[0] ? package_fields.titleID : NULL;
+    if ( scope != XPackageEnumerationScope::ThisOnly )
+        return enumerate_content_packages( scope, context, callback, &details, true );
     callback( context, &details );
     return S_OK;
 }
@@ -555,19 +685,20 @@ HRESULT WINAPI XPackageImpl::XPackageEnumeratePackages( XPackageKind kind, XPack
     return hr;
 }
 
-HRESULT xpackage_query_identifier( const char *requested_store, SIZE_T size, char *identifier )
+HRESULT xpackage_query_identifier( const char *requested_store, SIZE_T size, char *identifier, HRESULT missing )
 {
     HRESULT hr;
     if ( identifier && size ) identifier[0] = 0;
-    if ( !content_id( requested_store ) || !identifier ) return E_INVALIDARG;
+    if ( !requested_store || !identifier ) return E_INVALIDARG;
+    if ( !content_id( requested_store ) ) return missing;
     if ( size < 33 ) return E_NOT_SUFFICIENT_BUFFER;
     const auto config = nexus::GetGameConfiguration();
     if ( config && !config->storeId.empty() && !strcmp( requested_store, config->storeId.c_str() ) )
     {
         hr = package_identifier( identifier, size );
-        return hr == E_FAIL ? E_INVALIDARG : hr;
+        return hr == E_FAIL ? missing : hr;
     }
-    return content_query_identifier( requested_store, size, identifier );
+    return content_query_identifier( requested_store, size, identifier, missing );
 }
 
 HRESULT WINAPI XPackageImpl::XPackageRegisterPackageInstalled( XTaskQueueHandle queue, void *context,
@@ -600,13 +731,7 @@ HRESULT WINAPI XPackageImpl::XPackageEnumerateFeatures( const char *packageIdent
                                                         XPackageFeatureEnumerationCallback *callback )
 {
 
-    if ( !callback ) return E_INVALIDARG;
-
-    /* Optional features are declared in MicrosoftGame.config, and nothing
-     * installed here declares any: an enumeration that visits nothing is the
-     * true answer, not a failure. Refusing was enough to end Deep Rock
-     * Galactic, which put up a crash dialog carrying no message at all. */
-    return S_OK;
+    return enumerate_layout_features( packageIdentifier, context, callback );
 }
 
 BOOLEAN WINAPI XPackageImpl::XPackageUninstallPackage( const char *packageIdentifier )
@@ -670,9 +795,11 @@ HRESULT WINAPI XPackageImpl::XPackageRegisterPackageInstalled3( XTaskQueueHandle
 
 HRESULT WINAPI XPackageImpl::XPackageGetKind( const char *identifier, XPackageKind *kind )
 {
-    if ( !kind || !chunks_identifier( identifier ) ) return E_INVALIDARG;
+    if ( !kind || !identifier ) return E_INVALIDARG;
+    if ( !chunks_identifier( identifier ) ) return HRESULT_FROM_WIN32( ERROR_NOT_FOUND );
     WCHAR path[MAX_PATH];
     HRESULT hr = chunks_resolve( identifier, path );
+    if ( hr == E_GAMEPACKAGE_NO_PACKAGE_IDENTIFIER ) return HRESULT_FROM_WIN32( ERROR_NOT_FOUND );
     if ( FAILED( hr ) ) return hr;
     content_package package{};
     if ( !content_load( path, &package ) ) return E_GAMEPACKAGE_NO_PACKAGE_IDENTIFIER;

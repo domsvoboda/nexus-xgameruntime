@@ -59,7 +59,7 @@ static DWORD WINAPI worker(void *arg)
 {
     struct worker_state *s=arg;
     for(unsigned i=0;i<12;i++){
-        CHECK("concurrent-refresh",IXPackageImpl4_XPackageUpdateInstallationMonitor(package,s->monitor));
+        CHECK("concurrent-refresh",!IXPackageImpl4_XPackageUpdateInstallationMonitor(package,s->monitor));
         progress(s->monitor,TRUE,s->bytes);
     }
     return 0;
@@ -97,10 +97,16 @@ static void numeric_alias_contracts(void)
     XPackageChunkSelector mixed[2]={0};
     XPackageChunkAvailability availability;
     XPackageInstallationMonitorHandle monitor;
+    numeric.type=XPackageChunkSelectorType_Chunk;numeric.chunkId=2;
+    CHECK("numeric-unknown-guid",FAILED(IXPackageImpl4_XPackageFindChunkAvailability(package,"ffffffffffffffffffffffffffffffff",1,&numeric,&availability))&&availability==XPackageChunkAvailability_Unavailable);
+    write_file(layout_name,"not XML");
+    CHECK("numeric-corrupt-layout",FAILED(IXPackageImpl4_XPackageFindChunkAvailability(package,identifier,1,&numeric,&availability))&&availability==XPackageChunkAvailability_Unavailable);
     /* A placeholder is not proof of absence. A declared layout is. */
     write_file(layout_name,"<Package/>");
+    CHECK("empty-no-implicit-ready",IXPackageImpl4_XPackageFindChunkAvailability(package,identifier,0,NULL,&availability)==S_OK&&availability==XPackageChunkAvailability_Unavailable);
     numeric_availability(2,XPackageChunkAvailability_Ready);
     write_file(layout_name,"<Package><Chunk Id=\"Registration\"><FileGroup SourcePath=\".\" Include=\"MicrosoftGame.config\"/></Chunk></Package>");
+    CHECK("registration-no-implicit-ready",IXPackageImpl4_XPackageFindChunkAvailability(package,identifier,0,NULL,&availability)==S_OK&&availability==XPackageChunkAvailability_Unavailable);
     numeric_availability(2,XPackageChunkAvailability_Ready);
     write_file(layout_name,"<Package><Chunk Id=\"1000\"/></Package>");
     numeric_availability(2,XPackageChunkAvailability_Unavailable);
@@ -126,7 +132,7 @@ static void numeric_alias_contracts(void)
     full_path(L"mergeB.bin",target);CHECK("alias-remove-member",DeleteFileW(target));
     CHECK("alias-refresh-missing",IXPackageImpl4_XPackageUpdateInstallationMonitor(package,monitor));progress(monitor,FALSE,0);
     write_file(L"mergeB.bin","xyz");
-    CHECK("alias-refresh-short",IXPackageImpl4_XPackageUpdateInstallationMonitor(package,monitor));progress(monitor,FALSE,0);
+    CHECK("alias-refresh-short",!IXPackageImpl4_XPackageUpdateInstallationMonitor(package,monitor));progress(monitor,FALSE,0);
     numeric_availability(38,XPackageChunkAvailability_Unavailable);
     mixed[0]=numeric;mixed[1].type=XPackageChunkSelectorType_Language;mixed[1].language="en-US";
     CHECK("alias-mixed-does-not-hide-missing",IXPackageImpl4_XPackageFindChunkAvailability(package,identifier,2,mixed,&availability)==S_OK&&availability==XPackageChunkAvailability_Unavailable);
@@ -158,7 +164,7 @@ static void incomplete_contracts(void)
     full_path(L"nx_common_probe.bin",path);CHECK("remove-common",DeleteFileW(path));
     missing=create(1,&language);progress(missing,FALSE,0);
     for(unsigned i=0;i<24;i++){
-        CHECK("unchanged-missing-refresh",IXPackageImpl4_XPackageUpdateInstallationMonitor(package,missing));
+        CHECK("unchanged-missing-refresh",!IXPackageImpl4_XPackageUpdateInstallationMonitor(package,missing));
         progress(missing,FALSE,0);
     }
     /* A shared negative hint must not poison a selection that excludes it. */
@@ -169,7 +175,7 @@ static void incomplete_contracts(void)
     write_file(L"nx_common_probe.bin","share");
     full_path(L"nx_selected_probe.bin",path);locked=CreateFileW(path,GENERIC_WRITE,0,NULL,OPEN_EXISTING,0,NULL);
     CHECK("restore-then-lock",locked!=INVALID_HANDLE_VALUE);
-    CHECK("restoration-rechecks-other-files",IXPackageImpl4_XPackageUpdateInstallationMonitor(package,missing));progress(missing,FALSE,0);
+    CHECK("restoration-rechecks-other-files",!IXPackageImpl4_XPackageUpdateInstallationMonitor(package,missing));progress(missing,FALSE,0);
     if(locked!=INVALID_HANDLE_VALUE)CloseHandle(locked);
     CHECK("all-restored-refresh",IXPackageImpl4_XPackageUpdateInstallationMonitor(package,missing));progress(missing,TRUE,reg+5+9+5);
     write_file(L"nx_common_probe.bin","resized common");CHECK("restored-live-byte-count",IXPackageImpl4_XPackageUpdateInstallationMonitor(package,missing));progress(missing,TRUE,reg+14+9+5);
@@ -180,6 +186,36 @@ static void incomplete_contracts(void)
     write_file(layout_name,"<Package><Chunk Id=\"7\" Languages=\"en-US\"><FileGroup SourcePath=\".\" Include=\"nx_selected_probe.bin\"/></Chunk></Package>");
     CHECK("changed-layout-drops-old-blocker",IXPackageImpl4_XPackageUpdateInstallationMonitor(package,missing));progress(missing,TRUE,9);
     close_monitor(missing);write_file(layout_name,layout);write_file(L"nx_common_probe.bin","share");
+}
+static BOOLEAN WINAPI feature_seen(void *context,const XPackageChunkSelector *selector,XPackageChunkAvailability availability)
+{
+    if(!strcmp(selector->feature,"Maps"))*(XPackageChunkAvailability*)context=availability;
+    return TRUE;
+}
+static void feature_contracts(void)
+{
+    XPackageChunkSelector s={0};XPackageChunkAvailability av;
+    s.type=XPackageChunkSelectorType_Feature;s.feature="Maps";
+    write_file(layout_name,"<Package><Features><Feature Id='Maps' Tags='map'/><Feature Id='HD' Tags='hd'/></Features>"
+        "<Chunk Id='1' Tags='map' Languages='fr-FR'><FileGroup SourcePath='.' Include='absent.bin'/></Chunk>"
+        "<Chunk Id='2' Tags='map;hd#extras' Languages='en-US'><FileGroup SourcePath='.' Include='nx_selected_probe.bin'/></Chunk>"
+        "<Chunk Id='3'><FileGroup SourcePath='.' Include='nx_common_probe.bin'/></Chunk>"
+        "<Chunk Id='4' Tags='map' Devices='Xbox-Anaconda'><FileGroup SourcePath='.' Include='console.bin'/></Chunk>"
+        "<Chunk Id='5' Tags='hd#extras'><FileGroup SourcePath='.' Include='bonus.bin'/></Chunk></Package>");
+    CHECK("feature-language-ready",IXPackageImpl4_XPackageFindChunkAvailability(package,identifier,1,&s,&av)==S_OK&&av==XPackageChunkAvailability_Ready);
+    av=XPackageChunkAvailability_Unavailable;
+    CHECK("feature-enum-ready",IXPackageImpl4_XPackageEnumerateChunkAvailability(package,identifier,s.type,&av,feature_seen)==S_OK&&av==XPackageChunkAvailability_Ready);
+    selection(s.type,"Maps",0,TRUE,14);
+    s.feature="HD";
+    CHECK("feature-dependent-unknown",IXPackageImpl4_XPackageFindChunkAvailability(package,identifier,1,&s,&av)==E_NOTIMPL&&av==XPackageChunkAvailability_Unavailable);
+    s.feature="Maps";
+    WCHAR path[MAX_PATH];full_path(L"nx_common_probe.bin",path);CHECK("feature-remove-common",DeleteFileW(path));
+    CHECK("feature-needs-common",IXPackageImpl4_XPackageFindChunkAvailability(package,identifier,1,&s,&av)==S_OK&&av==XPackageChunkAvailability_Unavailable);
+    write_file(L"nx_common_probe.bin","share");
+    write_file(layout_name,"<Package><Chunk Id='1' Features='Maps' Languages='en-US'><FileGroup SourcePath='.' Include='nx_selected_probe.bin'/></Chunk>"
+        "<Chunk Id='2' Features='Maps' Languages='EN-us;fr-FR'><FileGroup SourcePath='.' Include='absent.bin'/></Chunk></Package>");
+    CHECK("feature-incomplete-locales",IXPackageImpl4_XPackageFindChunkAvailability(package,identifier,1,&s,&av)==S_OK&&av==XPackageChunkAvailability_Unavailable);
+    write_file(layout_name,layout);
 }
 static void cadence_contracts(IXThreadingImpl *threading)
 {
@@ -229,7 +265,8 @@ static void contracts(void)
     CHECK("delete-selected",DeleteFileW(path));CHECK("deleted-refresh",IXPackageImpl4_XPackageUpdateInstallationMonitor(package,m));progress(m,FALSE,0);
     write_file(L"nx_selected_probe.bin","replacement");CHECK("replace-refresh",IXPackageImpl4_XPackageUpdateInstallationMonitor(package,m));progress(m,TRUE,reg+11);
     write_file(L"nx_selected_probe.bin","synthetic");CHECK("resize-refresh",IXPackageImpl4_XPackageUpdateInstallationMonitor(package,m));progress(m,TRUE,reg+9);
-    write_file(layout_name,"not metadata");CHECK("invalid-refresh",!IXPackageImpl4_XPackageUpdateInstallationMonitor(package,m));progress(m,FALSE,0);
+    write_file(layout_name,"not metadata");CHECK("invalid-refresh",IXPackageImpl4_XPackageUpdateInstallationMonitor(package,m));progress(m,FALSE,0);
+    CHECK("invalid-repeat-unchanged",!IXPackageImpl4_XPackageUpdateInstallationMonitor(package,m));
     write_file(layout_name,layout);CHECK("restore-refresh",IXPackageImpl4_XPackageUpdateInstallationMonitor(package,m));progress(m,TRUE,reg+9);
     {
         HANDLE threads[8];struct worker_state state={m,reg+9};unsigned created=0;
@@ -258,12 +295,12 @@ static void run_child(const char *mode)
         s.type=XPackageChunkSelectorType_Language;s.language="en-US";full_path(L"nx_common_probe.bin",path);CHECK("trace-remove-common",DeleteFileW(path));
         m=create(1,&s);progress(m,FALSE,0);
         write_file(L"nx_repeat_begin.marker","begin");
-        for(unsigned i=0;i<8;i++){CHECK("trace-repeat-update",IXPackageImpl4_XPackageUpdateInstallationMonitor(package,m));progress(m,FALSE,0);}
+        for(unsigned i=0;i<8;i++){CHECK("trace-repeat-update",!IXPackageImpl4_XPackageUpdateInstallationMonitor(package,m));progress(m,FALSE,0);}
         write_file(L"nx_repeat_end.marker","end");
         write_file(L"nx_common_probe.bin","share");CHECK("trace-restored",IXPackageImpl4_XPackageUpdateInstallationMonitor(package,m));progress(m,TRUE,strlen(config)+5+9+5);close_monitor(m);
     }
     else {
-        IXThreadingImpl *threading=NULL;contracts(); incomplete_contracts(); numeric_alias_contracts();
+        IXThreadingImpl *threading=NULL;contracts(); incomplete_contracts(); numeric_alias_contracts(); feature_contracts();
         CHECK("cadence-threading",query(&CLSID_XThreadingImpl,&IID_IXThreadingImpl,(void**)&threading)==S_OK&&threading);
         if(threading){cadence_contracts(threading);IXThreadingImpl_Release(threading);}
     }

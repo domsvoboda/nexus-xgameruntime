@@ -195,10 +195,8 @@ static HRESULT game_license_register( XStoreContextHandle handle, XTaskQueueHand
         ;
     if ( !store )
         hr = E_INVALIDARG;
-    else if ( queue )
-        hr = ( threading )->XTaskQueueDuplicateHandle( queue, &registration->queue );
     else
-        hr = ( threading )->XTaskQueueGetCurrentProcessTaskQueue( &registration->queue ) ? S_OK : E_FAIL;
+        hr = nexus::CopyPrivateQueue( threading, queue, &registration->queue );
     if ( SUCCEEDED( hr ) )
     {
         registration->refs = 1;

@@ -15,13 +15,13 @@ const probes = [
     ['nexus_store-context', 61],
     ['nexus_store-public-fetch', 98],
     ['nexus_user-device-association',6309], ['nexus_user-audio',334], ['nexus_windows-account-metadata',1713],
-    ['nexus_game-relaunch',64], ['nexus_game-relaunch-search', 116], ['nexus_async-provider-contract',116], ['nexus_system_device_id', 332], ['nexus_async-schedule', 16],
+    ['nexus_game-relaunch',64], ['nexus_game-relaunch-search', 116], ['nexus_async-provider-contract',123], ['nexus_system_device_id', 332], ['nexus_async-schedule', 16],
     ['nexus_async-completion-lifetime', 2805], ['nexus_taskqueue-teardown', 20], ['nexus_taskqueue-composite-waiters', 96], ['nexus_taskqueue-unwind-wait', 17],
     ['nexus_taskqueue-close', 1137], ['nexus_taskqueue-contract', 1374],
     ['nexus_package-identity', 15], ['nexus_package-legacy', 175], ['nexus_package-chunks', 312],
     ['nexus_package-content',423], ['nexus_package-installed',110], ['nexus_package-monitors', 362], ['nexus_package-progress-bytes', 115],
     ['nexus_package-selection', 750],
-    ['nexus_gamesave-sync', 4245], ['nexus_gamesave-conflict-ui', 101], ['nexus_gamesave-lock-ui', 190], ['nexus_gamesave-transfer', 263], ['nexus_gamesave-commit', 183], ['nexus_gamesave-atomic', 598], ['nexus_gamesave-index', 1316], ['nexus_gamesave-fencing', 251], ['nexus_gamesave-lifecycle', 192], ['nexus_gamesave-files', 26],
+    ['nexus_gamesave-sync', 4245], ['nexus_gamesave-conflict-ui', 101], ['nexus_gamesave-lock-ui', 190], ['nexus_gamesave-transfer', 263], ['nexus_gamesave-commit', 183], ['nexus_gamesave-atomic', 598], ['nexus_gamesave-index', 1316], ['nexus_gamesave-fencing', 251], ['nexus_gamesave-lifecycle', 192], ['nexus_gamesave-files', 27],
     ['nexus_gamesave-file-paths', 55], ['nexus_gamesave-parallel', 70],
     ['nexus_game-invitations', 56, ['--component']],
     ['nexus_connectivity-events', 359],
@@ -173,7 +173,7 @@ try {
         if (!control.includes('NATIVE SAVE SDK SHADOW LOADED')) throw Error('Native save DLL shadow did not load in control');
         const locked = execute('gamesave-loader-opt-out','wine',[exe,'--loader-opt-out'],60000,[0],options('none'));
         const checks=locked.match(/CHECKS (\d+) FAILURES 0/);
-        if (!checks || Number(checks[1]) < 26 || !locked.includes('nexus-files: provider-ready cloud=0') ||
+        if (!checks || Number(checks[1]) < 27 || !locked.includes('nexus-files: provider-ready cloud=0') ||
             locked.includes('nexus-files: phase=account') || !locked.includes('nexus-files: cloud disabled by XODUS_SAVE_SYNC=none'))
             throw Error('Cloud opt-out did not load the packaged save DLL');
         proof.results.push({name:'gamesave-loader-opt-out',checks:Number(checks[1])+1,failures:0});

@@ -69,6 +69,12 @@ public:
     /* Signed in from the offline identity cache: no tokens exist, and token
      * requests report Microsoft as unreachable (User/OfflineIdentity.h). */
     bool offline{};
+    /* Epoch of the currently published signed-in account. A later handle for
+     * the same Xbox account keeps the earlier handle current. */
+    UINT64 accountEpoch{};
+    /* A player ID is not a credential generation. A different Store account
+     * can supply a license without replacing the Xbox player. */
+    XUserLocalId localId{};
     XUser() : XUser( GetUserTransport() ) {}
     explicit XUser( UserTransport &transport ) : transport( transport )
     {
@@ -99,3 +105,4 @@ private:
 
 HRESULT WaitForUserSignInWorkers( DWORD timeout ) noexcept;
 void StopUserPrivilegeRefresh() noexcept;
+HRESULT ResetSignedInUserForTests() noexcept;

@@ -211,6 +211,7 @@ static HRESULT WINAPI addon_license_provider( XAsyncOp op, const XAsyncProviderD
 static HRESULT addon_license_begin( XStoreContextHandle store, XAsyncBlock *async )
 {
     struct addon_license_async *context;
+    char market[16];
     UINT64 xuid, serial;
     UINT32 i;
     SIZE_T size;
@@ -219,6 +220,7 @@ static HRESULT addon_license_begin( XStoreContextHandle store, XAsyncBlock *asyn
     if ( !async ) return E_INVALIDARG;
     if ( FAILED( hr = entitled_store_identity( store, &xuid, &serial ) ) ) return hr;
     if ( !entitled_id( GetStoreProductId() ) ) return E_GAME_MISSING_GAME_CONFIG;
+    if ( FAILED( store_market( market ) ) ) return E_INVALIDARG;
     if ( !( context = static_cast<std::remove_reference_t<decltype( context )>>( calloc( 1, sizeof( *context ) ) ) ) )
         return E_OUTOFMEMORY;
     context->refs = 1;
@@ -240,7 +242,7 @@ static HRESULT addon_license_begin( XStoreContextHandle store, XAsyncBlock *asyn
         size += written;
     }
     written = snprintf( context->request + size, sizeof( context->request ) - size,
-                        "<ProductKinds>6</ProductKinds><Market>US</Market><Language>en-US</Language></Request>" );
+                        "<ProductKinds>6</ProductKinds><Market>%s</Market><Language>en-US</Language></Request>", market );
     if ( written < 0 || ( SIZE_T )written >= sizeof( context->request ) - size )
     {
         free( context );

@@ -180,13 +180,9 @@ static HRESULT connectivity_register( XTaskQueueHandle queue, void *context,
     if ( !( registration = static_cast<connectivity_registration *>( calloc( 1, sizeof( *registration ) ) ) ) )
         return E_OUTOFMEMORY;
     registration->ref = 1; /* local */
-    if ( queue )
-        hr = ( x_threading_impl )->XTaskQueueDuplicateHandle( queue, &registration->queue );
-    else
-        hr = ( x_threading_impl )->XTaskQueueGetCurrentProcessTaskQueue( &registration->queue ) ? S_OK : E_FAIL;
+    hr = nexus::CopyPrivateQueue( x_threading_impl, queue, &registration->queue );
     if ( SUCCEEDED( hr ) )
-        hr = ( x_threading_impl )->XTaskQueueCreate( XTaskQueueDispatchMode::ThreadPool,
-                                                   XTaskQueueDispatchMode::ThreadPool, &registration->poll_queue );
+        hr = nexus::PrivatePoolQueue( x_threading_impl, &registration->poll_queue );
     if ( FAILED( hr ) )
     {
         connectivity_release( registration );

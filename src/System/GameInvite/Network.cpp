@@ -95,7 +95,7 @@ static HRESULT Authorization( XUserHandle user, const char *method, const std::s
 {
     if ( !user || !xuser_is_current_account( user ) ) return E_ACCESSDENIED;
     XTaskQueueHandle queue = nullptr;
-    auto hr = x_threading_impl->XTaskQueueCreate( XTaskQueueDispatchMode::ThreadPool, XTaskQueueDispatchMode::ThreadPool, &queue );
+    auto hr = nexus::PrivatePoolQueue( x_threading_impl, &queue );
     if ( FAILED( hr ) ) return hr;
     XAsyncBlock async{}; async.queue = queue;
     hr = x_user_impl->XUserGetTokenAndSignatureAsync( user, XUserGetTokenAndSignatureOptions::None, method, url.c_str(), 0, nullptr, body.size(), body.data(), &async );

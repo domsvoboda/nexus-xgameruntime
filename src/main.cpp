@@ -202,6 +202,8 @@ HRESULT WINAPI NexusRegisterCloudShutdown(nexus::CloudShutdownCallback callback,
 
 HRESULT WINAPI UninitializeApiImpl()
 {
+    nexus::StopHandleTracking();
+    ResetCustomDialogs();
     nexus::presence::Stop();
     StopUserPrivilegeRefresh();
     /* Explicit process shutdown is the only place that retires the persistent

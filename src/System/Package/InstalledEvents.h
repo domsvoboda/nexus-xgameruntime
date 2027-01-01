@@ -186,8 +186,7 @@ static HRESULT installed_package_register( XTaskQueueHandle queue, void *context
     subscription->threading = threading;
     subscription->callback = callback;
     subscription->context = context;
-    hr = queue ? threading->XTaskQueueDuplicateHandle( queue, &subscription->queue )
-               : threading->XTaskQueueGetCurrentProcessTaskQueue( &subscription->queue ) ? S_OK : E_FAIL;
+    hr = nexus::CopyPrivateQueue( threading, queue, &subscription->queue );
     if ( SUCCEEDED( hr ) ) hr = installed_package_refresh( subscription, TRUE );
     if ( SUCCEEDED( hr ) && !( subscription->stop = CreateEventW( NULL, TRUE, FALSE, NULL ) ) )
         hr = HRESULT_FROM_WIN32( GetLastError() );

@@ -674,9 +674,22 @@ struct receipt_preview
     UINT64 negative_until;
 };
 
+/* Most PC Store operations are account-wide. Only an explicitly user-bound
+ * operation supplies an epoch and a reader for its published account. */
+struct receipt_account_guard
+{
+    UINT64 expected;
+    HRESULT ( *read_epoch )( UINT64 * );
+    bool current() const
+    {
+        UINT64 active;
+        return !expected || ( read_epoch && SUCCEEDED( read_epoch( &active ) ) && active == expected );
+    }
+};
+
 static HRESULT entitled_fetch( const char *request, LONG *canceled, struct entitled_snapshot **out,
                                BOOL include_collection_data = FALSE, const char *target_product = nullptr,
-                               receipt_preview *preview = nullptr )
+                               receipt_preview *preview = nullptr, receipt_account_guard account = {} )
 {
     xmlDocPtr doc = NULL, result = NULL;
     xmlNodePtr root, node, response_root;
@@ -754,6 +767,9 @@ static HRESULT entitled_fetch( const char *request, LONG *canceled, struct entit
             sprintf( nonce + j * 2, "%02x", random[j] );
         hr = xodus_store_license_body( ( const char ** )&ids[batch], std::min<UINT32>( 64, count - batch ), nonce,
                                        &body, include_collection_data || check_preview );
+        // Admission boundary, not a lock across the backend call. A request
+        // already admitted can finish; never use its reply after a switch.
+        if ( !account.current() ) hr = E_ACCESSDENIED;
         if ( SUCCEEDED( hr ) )
         {
             if ( include_collection_data || check_preview )
@@ -762,6 +778,7 @@ static HRESULT entitled_fetch( const char *request, LONG *canceled, struct entit
                 hr = xodus_store_license_xml( body, strlen( body ), &jwt, canceled, deadline );
         }
         free( body );
+        if ( !account.current() ) hr = E_ACCESSDENIED;
         if ( SUCCEEDED( hr ) && InterlockedCompareExchange( canceled, 0, 0 ) ) hr = E_ABORT;
         if ( SUCCEEDED( hr ) ) hr = receipt_load( jwt, nonce, &claim, &token_expiry, &certificate_cache );
         xodus_store_license_note( "store-entitled-receipt", hr );
@@ -865,7 +882,7 @@ done:
 }
 
 static HRESULT entitled_fetch_for_product( const char *request, LONG *canceled, struct entitled_snapshot **out,
-                                          const char *store_id )
+                                          const char *store_id, receipt_account_guard account = {} )
 {
-    return entitled_fetch( request, canceled, out, FALSE, store_id );
+    return entitled_fetch( request, canceled, out, FALSE, store_id, nullptr, account );
 }

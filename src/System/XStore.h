@@ -42,7 +42,7 @@ public:
     HRESULT WINAPI XStoreProductsQueryNextPageResult( XAsyncBlock *async,
                                                       XStoreProductQueryHandle *productQueryHandle ) override;
     void WINAPI XStoreCloseProductsQueryHandle( XStoreProductQueryHandle productQueryHandle ) override;
-    HRESULT WINAPI XStoreAcquireLicenseForPackageAsync( const XStoreProductQueryHandle productQueryHandle,
+    HRESULT WINAPI XStoreAcquireLicenseForPackageAsync( const XStoreContextHandle storeContextHandle,
                                                         const char *packageIdentifier, XAsyncBlock *async ) override;
     HRESULT WINAPI XStoreAcquireLicenseForPackageResult( XAsyncBlock *async,
                                                          XStoreLicenseHandle *storeLicenseHandle ) override;
@@ -122,7 +122,7 @@ public:
                                                           XAsyncBlock *async ) override;
     HRESULT WINAPI XStoreDownloadAndInstallPackagesResultCount( XAsyncBlock *async, UINT32 *count ) override;
     HRESULT WINAPI XStoreDownloadAndInstallPackagesResult( XAsyncBlock *async, UINT32 count,
-                                                           char **packageIdentifiers ) override;
+                                                           XStorePackageIdentifier *packageIdentifiers ) override;
     HRESULT WINAPI XStoreQueryPackageIdentifier( const char *productId, SIZE_T size, char *packageIdentifier ) override;
     HRESULT WINAPI XStoreRegisterGameLicenseChanged( XStoreContextHandle storeContextHandle, XTaskQueueHandle queue,
                                                      void *context, XStoreGameLicenseChangedCallback *callback,
@@ -164,4 +164,6 @@ public:
     HRESULT WINAPI XStoreShowGiftingUIResult( XAsyncBlock *async ) override;
 };
 IXStoreImpl *GetStoreInterface() noexcept;
+HRESULT xstore_acquire_package_license( XStoreContextHandle store, const char *identifier, XAsyncBlock *async,
+                                       UINT64 expected_epoch );
 void xstore_prefetch_start( void );
