@@ -260,7 +260,7 @@ static HRESULT can_acquire_begin( XStoreContextHandle store, const char *store_i
     can_acquire_async *context;
     UINT64 xuid, serial;
     char language[128] = "en-US", market[16] = "US";
-    WCHAR locale[85], country[16];
+    WCHAR locale[85];
     HRESULT hr;
     int length;
     if ( !async || !entitled_id( store_id ) ) return E_INVALIDARG;
@@ -268,8 +268,7 @@ static HRESULT can_acquire_begin( XStoreContextHandle store, const char *store_i
     if ( !entitled_id( GetStoreProductId() ) ) return E_GAME_MISSING_GAME_CONFIG;
     if ( GetUserDefaultLocaleName( locale, ARRAY_SIZE( locale ) ) )
         WideCharToMultiByte( CP_UTF8, 0, locale, -1, language, sizeof( language ), NULL, NULL );
-    if ( GetLocaleInfoEx( LOCALE_NAME_USER_DEFAULT, LOCALE_SISO3166CTRYNAME, country, ARRAY_SIZE( country ) ) )
-        WideCharToMultiByte( CP_UTF8, 0, country, -1, market, sizeof( market ), NULL, NULL );
+    if ( FAILED( store_market( market ) ) ) return E_INVALIDARG;
     if ( !( context = static_cast<std::remove_reference_t<decltype( context )>>( calloc( 1, sizeof( *context ) ) ) ) )
         return E_OUTOFMEMORY;
     context->store = store;

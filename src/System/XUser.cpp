@@ -20,6 +20,7 @@
  */
 
 #include "User/XUserImpl.h"
+#include "Threading/SizedResult.h"
 #include "User/Presence.h"
 #include "User/OfflineIdentity.h"
 #include "../Runtime/Configuration.h"
@@ -295,12 +296,14 @@ static char *xml_child_content( xmlNodePtr root, const char *name )
     return NULL;
 }
 
-HRESULT xodus_store_package_updates_xml( const char *request, SIZE_T request_size, char **response, UINT16 *size )
+HRESULT xodus_store_package_updates_xml( const char *request, SIZE_T request_size, char **response, UINT16 *size,
+                                         DWORD remaining, LONG *canceled )
 {
     if ( !request || !request_size || request_size > 0xffff || !response || !size ) return E_INVALIDARG;
     *response = NULL;
     *size = 0;
-    return xodus_request( 9, request, request_size, response, size );
+    return xodus_request_with_shared_cancellation( 9, request, static_cast<UINT16>( request_size ), response,
+                                                   size, remaining, nullptr, canceled );
 }
 
 HRESULT xodus_store_license_body( const char **product_ids, SIZE_T count, const char *nonce, char **body,
@@ -712,12 +715,14 @@ static HRESULT xsts_authorize( XUserHandle user, const char *relyingParty, BOOL 
 static HRESULT xsts_authorize_privilege( XUserHandle user, const char *relyingParty, BOOL title, char **auth,
                                          XUserPrivilege privilege, BOOLEAN *granted, bool presence = false,
                                          UINT64 *expires = nullptr, const std::atomic<bool> *cancel = nullptr,
-                                         BYTE ( *verifiedPrivileges )[256] = nullptr );
+                                         BYTE ( *verifiedPrivileges )[256] = nullptr,
+                                         bool require_current = false );
 static HRESULT xuser_signed_request_cancellable( XUserHandle user, const char *method, const char *url,
                                                  const char *auth, const char *extraHeaders, const void *body,
                                                  DWORD bodySize, DWORD *status, BYTE **buffer, SIZE_T *bufferSize,
                                                  const std::atomic<bool> *cancel, SIZE_T limit = 0,
-                                                 SRWLOCK *signatureLock = nullptr, bool retry = true );
+                                                 SRWLOCK *signatureLock = nullptr, bool retry = true,
+                                                 bool require_current = false );
 static char *hstring_to_utf8( HSTRING string );
 static WCHAR *utf8_to_wide( const char *string );
 
@@ -1965,6 +1970,8 @@ HRESULT WINAPI XUserImpl::XUserGetMaxUsers( UINT32 *maxUsers )
 }
 
 static struct XUser *signed_in_user;
+static UINT64 signed_in_account_epoch;
+static UINT64 next_local_player_id;
 static SRWLOCK signed_in_section = SRWLOCK_INIT;
 static SRWLOCK identity_generation_section = SRWLOCK_INIT;
 static UINT64 identity_generation = 1;
@@ -2002,9 +2009,30 @@ BOOL xuser_current_account_binding( UINT64 *xuid, char store[17], char xbox[17] 
     return bound;
 }
 
+static bool same_signed_in_account( const struct XUser *current, const struct XUser *next ) noexcept
+{
+    return current && next && !current->cancelled && !next->cancelled && current->xuid &&
+           current->xuid == next->xuid && current->offline == next->offline &&
+           &current->transport == &next->transport &&
+           !strcmp( current->xbox_msa_id, next->xbox_msa_id ) &&
+           !strcmp( current->store_msa_id, next->store_msa_id );
+}
+
 static void set_signed_in_user( struct XUser *user )
 {
     AcquireSRWLockExclusive( &signed_in_section );
+    if ( !signed_in_account_epoch || !same_signed_in_account( signed_in_user, user ) )
+    {
+        if ( !++signed_in_account_epoch ) ++signed_in_account_epoch;
+    }
+    user->accountEpoch = signed_in_account_epoch;
+    if ( signed_in_user && signed_in_user->xuid == user->xuid )
+        user->localId = signed_in_user->localId;
+    else
+    {
+        if ( !++next_local_player_id ) ++next_local_player_id;
+        user->localId.value = next_local_player_id;
+    }
     ( user )->AddRef();
     if ( signed_in_user )
     {
@@ -2023,11 +2051,34 @@ void StopUserPrivilegeRefresh() noexcept
     ReleaseSRWLockShared( &signed_in_section );
 }
 
+/* Test isolation only: release the process-global account reference so a
+ * following test can exercise the genuine no-signed-in-user paths. The
+ * account epoch stays monotonic, so previously issued handles remain stale. */
+HRESULT ResetSignedInUserForTests() noexcept
+{
+    const HRESULT quiescent = WaitForUserSignInWorkers( 5000 );
+    struct XUser *previous;
+    AcquireSRWLockExclusive( &signed_in_section );
+    previous = signed_in_user;
+    signed_in_user = nullptr;
+    nexus::user::offlineIdentityInUse = false;
+    ReleaseSRWLockExclusive( &signed_in_section );
+    if ( previous )
+    {
+        previous->StopPrivilegeRefresh();
+        previous->Release();
+    }
+    return quiescent;
+}
+
 BOOL xuser_is_current_user( XUserHandle user )
 {
     BOOL current;
     AcquireSRWLockExclusive( &signed_in_section );
-    current = user && user == signed_in_user;
+    current = user && signed_in_user && !user->cancelled &&
+              ( user == signed_in_user ||
+                ( signed_in_account_epoch && user->accountEpoch == signed_in_account_epoch &&
+                  same_signed_in_account( signed_in_user, user ) ) );
     ReleaseSRWLockExclusive( &signed_in_section );
     return current;
 }
@@ -2051,13 +2102,36 @@ BOOL xuser_is_current_account( XUserHandle user )
     return bound && xuid == current;
 }
 
+/* Internal consumers need the current player, not the player originally
+ * assigned a particular local ID. Pin the selection under the same lock. */
+HRESULT xuser_duplicate_current( XUserHandle *handle )
+{
+    if ( !handle ) return E_INVALIDARG;
+    AcquireSRWLockShared( &signed_in_section );
+    *handle = signed_in_user;
+    if ( *handle ) ( *handle )->AddRef();
+    ReleaseSRWLockShared( &signed_in_section );
+    return *handle ? S_OK : E_GAMEUSER_USER_NOT_FOUND;
+}
+
+HRESULT xuser_current_account_epoch( UINT64 *epoch )
+{
+    if ( !epoch ) return E_INVALIDARG;
+    AcquireSRWLockShared( &signed_in_section );
+    *epoch = signed_in_user && signed_in_user->xuid && !signed_in_user->cancelled ? signed_in_user->accountEpoch : 0;
+    ReleaseSRWLockShared( &signed_in_section );
+    return *epoch ? S_OK : E_GAMEUSER_USER_NOT_FOUND;
+}
+
 static HRESULT find_signed_in_user( UINT64 xuid, UINT64 localId, XUserHandle *handle )
 {
     HRESULT hr = E_GAMEUSER_USER_NOT_FOUND;
     if ( !handle ) return E_INVALIDARG;
     *handle = NULL;
+    if ( !xuid && !localId ) return E_INVALIDARG;
     AcquireSRWLockExclusive( &signed_in_section );
-    if ( signed_in_user && ( ( xuid && signed_in_user->xuid == xuid ) || ( localId && localId == 1 ) ) )
+    if ( signed_in_user && ( ( xuid && signed_in_user->xuid == xuid ) ||
+                             ( localId && localId == signed_in_user->localId.value ) ) )
     {
         ( signed_in_user )->AddRef();
         *handle = signed_in_user;
@@ -2198,7 +2272,7 @@ HRESULT WINAPI XUserImpl::XUserGetLocalId( XUserHandle user, XUserLocalId *userL
 {
 
     if ( !user || !userLocalId ) return E_INVALIDARG;
-    userLocalId->value = 1;
+    *userLocalId = user->localId;
     return S_OK;
 }
 
@@ -2236,9 +2310,12 @@ HRESULT WINAPI XUserImpl::XUserGetState( XUserHandle user, XUserState *state )
 {
 
     if ( !user || !state ) return E_INVALIDARG;
-    /* SignedIn describes platform identity, not network connectivity. Preserve
-     * the PR#28 XUser handle and its real identity/token/cloud-save data. */
-    *state = user->xuid ? XUserState::SignedIn : XUserState::SignedOut;
+    /* Network connectivity and the Store role do not determine player state.
+     * A retained handle keeps its identity but must not track a replacement. */
+    AcquireSRWLockShared( &signed_in_section );
+    *state = signed_in_user && user->localId.value && user->localId.value == signed_in_user->localId.value
+                 ? XUserState::SignedIn : XUserState::SignedOut;
+    ReleaseSRWLockShared( &signed_in_section );
     return S_OK;
 }
 
@@ -2447,6 +2524,7 @@ static DWORD WINAPI gamer_picture_worker_thread( void *arg )
     return 0;
 }
 
+static const char pictureIdentity{};
 static HRESULT WINAPI XUserGetGamerPictureProvider( XAsyncOp op, const XAsyncProviderData *data )
 {
     struct XUserGetGamerPictureContext *context = static_cast<struct XUserGetGamerPictureContext *>( data->context );
@@ -2499,7 +2577,7 @@ HRESULT WINAPI XUserImpl::XUserGetGamerPictureAsync( XUserHandle user, XUserGame
         return hr;
     }
 
-    hr = ( xthreading )->XAsyncBegin( async, context, NULL, "XUserGetGamerPictureAsync", XUserGetGamerPictureProvider );
+    hr = ( xthreading )->XAsyncBegin( async, context, &pictureIdentity, "XUserGetGamerPictureAsync", XUserGetGamerPictureProvider );
     ( xthreading )->Release();
     if ( FAILED( hr ) ) gamer_picture_release( context );
     return hr;
@@ -2507,13 +2585,8 @@ HRESULT WINAPI XUserImpl::XUserGetGamerPictureAsync( XUserHandle user, XUserGame
 
 HRESULT WINAPI XUserImpl::XUserGetGamerPictureResultSize( XAsyncBlock *async, SIZE_T *bufferSize )
 {
-    IXThreadingImpl *xthreading;
-    HRESULT hr;
-
-    if ( FAILED( hr = QueryApiImpl( CLSID_XThreadingImpl, IID_IXThreadingImpl, ( void ** )&xthreading ) ) ) return hr;
-    hr = ( xthreading )->XAsyncGetResultSize( async, bufferSize );
-    ( xthreading )->Release();
-    return hr;
+    if ( bufferSize ) *bufferSize = 0;
+    return nexus::GetAsyncResultSizeForIdentity( async, &pictureIdentity, bufferSize );
 }
 
 HRESULT WINAPI XUserImpl::XUserGetGamerPictureResult( XAsyncBlock *async, SIZE_T bufferSize, void *buffer,
@@ -2523,7 +2596,7 @@ HRESULT WINAPI XUserImpl::XUserGetGamerPictureResult( XAsyncBlock *async, SIZE_T
     HRESULT hr;
 
     if ( FAILED( hr = QueryApiImpl( CLSID_XThreadingImpl, IID_IXThreadingImpl, ( void ** )&xthreading ) ) ) return hr;
-    hr = ( xthreading )->XAsyncGetResult( async, NULL, bufferSize, buffer, bufferUsed );
+    hr = nexus::ReadSizedResult( xthreading, async, &pictureIdentity, bufferSize, buffer, bufferUsed );
     ( xthreading )->Release();
     return hr;
 }
@@ -2749,25 +2822,38 @@ HRESULT WINAPI XUserImpl::XUserCheckPrivilege( XUserHandle user, XUserPrivilegeO
     return user->CheckPrivilege( privilege, hasPrivilege, reason );
 }
 
-static HRESULT user_verify_privilege( XUser *iface, XUserPrivilege privilege )
+static HRESULT user_verify_privilege( XUser *iface, XUserPrivilege privilege, const bool require_current = false )
 {
     XUserHandle user = iface;
     BOOLEAN granted = FALSE;
     char *auth = NULL;
     HRESULT hr;
-    if ( FAILED( hr = user_wait_init( user ) ) ) return hr;
+    /* The async call was admitted while its handle was current. An account
+     * switch while it waits or negotiates must not publish a result for the
+     * replaced identity; a new handle for the same account stays current. */
+    if ( require_current && !xuser_is_current_user( iface ) ) return E_INVALIDARG;
+    hr = user_wait_init( user );
+    if ( require_current && !xuser_is_current_user( iface ) ) return E_INVALIDARG;
+    if ( FAILED( hr ) ) return hr;
     if ( !user->xuid || !user->userToken || !user->deviceToken || !user->proofKey ) return E_GAMEUSER_NO_AUTH_USER;
     AcquireSRWLockExclusive( &user->privilegeLock );
     advance_privilege_revision( *user );
     ReleaseSRWLockExclusive( &user->privilegeLock );
-    hr = xsts_authorize_privilege( user, "http://xboxlive.com", TRUE, &auth, privilege, &granted );
+    hr = xsts_authorize_privilege( user, "http://xboxlive.com", TRUE, &auth, privilege, &granted, false, nullptr,
+                                   nullptr, nullptr, require_current );
     free( auth );
     if ( SUCCEEDED( hr ) && !granted ) hr = E_GAMEUSER_FAILED_TO_RESOLVE;
+    if ( require_current && !xuser_is_current_user( iface ) ) hr = E_INVALIDARG;
     /* Parent/ban/subscription remediation UI is not implemented. Never claim
      * resolution, or change account settings, when the service denies access. */
     auth_metadata( "resolve-privilege", user, hr, 0, TRUE, !!user->titleToken );
 
     return hr;
+}
+
+static HRESULT user_verify_current_privilege( XUser *iface, XUserPrivilege privilege )
+{
+    return user_verify_privilege( iface, privilege, true );
 }
 
 HRESULT WINAPI XUserImpl::XUserResolvePrivilegeWithUiAsync( XUserHandle user, XUserPrivilegeOptions options,
@@ -2778,7 +2864,7 @@ HRESULT WINAPI XUserImpl::XUserResolvePrivilegeWithUiAsync( XUserHandle user, XU
 
     if ( !user || !async || !xuser_is_current_user( user ) ) return E_INVALIDARG;
     if ( FAILED( hr = QueryApiImpl( CLSID_XThreadingImpl, IID_IXThreadingImpl, ( void ** )&threading ) ) ) return hr;
-    hr = privilege_begin( threading, user, options, privilege, async, user_verify_privilege );
+    hr = privilege_begin( threading, user, options, privilege, async, user_verify_current_privilege );
     ( threading )->Release();
     return hr;
 }
@@ -3155,15 +3241,9 @@ error:
 
 HRESULT WINAPI XUserImpl::XUserGetTokenAndSignatureResultSize( XAsyncBlock *async, SIZE_T *bufferSize )
 {
-    IXThreadingImpl *xthreading;
-    HRESULT hr;
-
     if ( !async || !bufferSize ) return E_POINTER;
     *bufferSize = 0;
-    if ( FAILED( hr = QueryApiImpl( CLSID_XThreadingImpl, IID_IXThreadingImpl, ( void ** )&xthreading ) ) ) return hr;
-    hr = ( xthreading )->XAsyncGetResultSize( async, bufferSize );
-    ( xthreading )->Release();
-    return hr;
+    return nexus::GetAsyncResultSizeForIdentity( async, &tokenSignatureIdentity, bufferSize );
 }
 
 HRESULT WINAPI XUserImpl::XUserGetTokenAndSignatureResult( XAsyncBlock *async, SIZE_T bufferSize, void *buffer,
@@ -3178,7 +3258,7 @@ HRESULT WINAPI XUserImpl::XUserGetTokenAndSignatureResult( XAsyncBlock *async, S
     if ( bufferUsed ) *bufferUsed = 0;
     if ( !async || ( bufferSize && !buffer ) ) return E_INVALIDARG;
     if ( FAILED( hr = QueryApiImpl( CLSID_XThreadingImpl, IID_IXThreadingImpl, ( void ** )&xthreading ) ) ) return hr;
-    hr = ( xthreading )->XAsyncGetResult( async, &tokenSignatureIdentity, bufferSize, buffer, bufferUsed );
+    hr = nexus::ReadSizedResult( xthreading, async, &tokenSignatureIdentity, bufferSize, buffer, bufferUsed );
     if ( SUCCEEDED( hr ) ) *ptrToBuffer = ( XUserGetTokenAndSignatureData * )buffer;
     ( xthreading )->Release();
     return hr;
@@ -3270,15 +3350,9 @@ error:
 
 HRESULT WINAPI XUserImpl::XUserGetTokenAndSignatureUtf16ResultSize( XAsyncBlock *async, SIZE_T *bufferSize )
 {
-    IXThreadingImpl *xthreading;
-    HRESULT hr;
-
     if ( !async || !bufferSize ) return E_POINTER;
     *bufferSize = 0;
-    if ( FAILED( hr = QueryApiImpl( CLSID_XThreadingImpl, IID_IXThreadingImpl, ( void ** )&xthreading ) ) ) return hr;
-    hr = ( xthreading )->XAsyncGetResultSize( async, bufferSize );
-    ( xthreading )->Release();
-    return hr;
+    return nexus::GetAsyncResultSizeForIdentity( async, &tokenSignatureUtf16Identity, bufferSize );
 }
 
 HRESULT WINAPI XUserImpl::XUserGetTokenAndSignatureUtf16Result( XAsyncBlock *async, SIZE_T bufferSize, void *buffer,
@@ -3293,7 +3367,7 @@ HRESULT WINAPI XUserImpl::XUserGetTokenAndSignatureUtf16Result( XAsyncBlock *asy
     if ( bufferUsed ) *bufferUsed = 0;
     if ( !async || ( bufferSize && !buffer ) ) return E_INVALIDARG;
     if ( FAILED( hr = QueryApiImpl( CLSID_XThreadingImpl, IID_IXThreadingImpl, ( void ** )&xthreading ) ) ) return hr;
-    hr = ( xthreading )->XAsyncGetResult( async, &tokenSignatureUtf16Identity, bufferSize, buffer, bufferUsed );
+    hr = nexus::ReadSizedResult( xthreading, async, &tokenSignatureUtf16Identity, bufferSize, buffer, bufferUsed );
     if ( SUCCEEDED( hr ) ) *ptrToBuffer = ( XUserGetTokenAndSignatureUtf16Data * )buffer;
     ( xthreading )->Release();
     return hr;
@@ -3354,12 +3428,7 @@ HRESULT WINAPI XUserImpl::XUserRegisterForChangeEvent( XTaskQueueHandle queue, v
         ( threading )->Release();
         return E_OUTOFMEMORY;
     }
-    if ( queue )
-        hr = ( threading )->XTaskQueueDuplicateHandle( queue, &registration->queue );
-    else
-        hr = ( threading )->XTaskQueueGetCurrentProcessTaskQueue( &registration->queue )
-                 ? S_OK
-                 : HRESULT_FROM_WIN32( ERROR_NO_TASK_QUEUE );
+    hr = nexus::CopyPrivateQueue( threading, queue, &registration->queue, HRESULT_FROM_WIN32( ERROR_NO_TASK_QUEUE ) );
     if ( FAILED( hr ) )
     {
         free( registration );
@@ -3516,7 +3585,7 @@ HRESULT WINAPI XUserImpl::XUserSignOutResult( XAsyncBlock *async )
 HRESULT WINAPI XUserImpl::XUserGetGamertag( XUserHandle user, XUserGamertagComponent gamertagComponent,
                                             SIZE_T gamertagSize, char *gamertag, SIZE_T *gamertagUsed )
 {
-
+    if ( !user || !gamertag ) return E_INVALIDARG;
     if ( FAILED( user_wait_init( user ) ) ) return E_GAMEUSER_NO_DEFAULT_USER;
 
     switch ( gamertagComponent )
@@ -3553,8 +3622,15 @@ HRESULT WINAPI XUserImpl::XUserGetGamertag( XUserHandle user, XUserGamertagCompo
 
 HRESULT WINAPI XUserImpl::XUserFindForDevice( const APP_LOCAL_DEVICE_ID *deviceId, XUserHandle *handle )
 {
-
-    return E_NOTIMPL;
+    if ( !handle ) return E_INVALIDARG;
+    *handle = nullptr;
+    if ( !deviceId ) return E_INVALIDARG;
+    // Without a signed-in user the association set is necessarily empty.
+    // Never infer that a signed-in user owns every connected controller.
+    AcquireSRWLockShared( &signed_in_section );
+    const bool signedIn = signed_in_user != nullptr;
+    ReleaseSRWLockShared( &signed_in_section );
+    return signedIn ? E_NOTIMPL : E_GAMEUSER_USER_NOT_FOUND;
 }
 
 #include "User/DeviceAssociations.h"
@@ -3564,7 +3640,7 @@ static BOOL audio_current_user( XUserLocalId *local )
     BOOL available;
     AcquireSRWLockExclusive( &signed_in_section );
     available = signed_in_user != NULL;
-    if ( available ) local->value = 1;
+    if ( available ) *local = signed_in_user->localId;
     ReleaseSRWLockExclusive( &signed_in_section );
     return available;
 }
@@ -3652,7 +3728,7 @@ static HRESULT xuser_signed_request_cancellable( XUserHandle user, const char *m
                                                  const char *auth, const char *extraHeaders, const void *body,
                                                  DWORD bodySize, DWORD *status, BYTE **buffer, SIZE_T *bufferSize,
                                                  const std::atomic<bool> *cancel, SIZE_T limit, SRWLOCK *signatureLock,
-                                                 bool retry )
+                                                 bool retry, bool require_current )
 {
     WCHAR *methodW = NULL, *urlW = NULL, *headersW = NULL;
     char signature[105] = { 0 }, *headers = NULL;
@@ -3686,6 +3762,11 @@ static HRESULT xuser_signed_request_cancellable( XUserHandle user, const char *m
                 hr = E_ABORT;
                 break;
             }
+            if ( require_current && !xuser_is_current_user( user ) )
+            {
+                hr = E_INVALIDARG;
+                break;
+            }
             if ( attempt )
             {
                 if ( !cancel )
@@ -3715,8 +3796,18 @@ static HRESULT xuser_signed_request_cancellable( XUserHandle user, const char *m
                 hr = E_ABORT;
                 break;
             }
+            if ( require_current && !xuser_is_current_user( user ) )
+            {
+                hr = E_INVALIDARG;
+                break;
+            }
             hr = limit ? http_get_raw_bounded( urlW, headersW, limit, status, buffer, bufferSize )
                        : user->transport.HttpRaw( methodW, urlW, headersW, body, bodySize, status, buffer, bufferSize );
+            if ( require_current && !xuser_is_current_user( user ) )
+            {
+                hr = E_INVALIDARG;
+                break;
+            }
             if ( !retry || ( SUCCEEDED( hr ) && *status < 500 ) ) break;
             if ( hr == E_ABORT || hr == E_INVALIDARG || hr == E_OUTOFMEMORY || hr == NEXUS_HTTP_BODY_LIMIT ) break;
             if ( SUCCEEDED( hr ) )
@@ -3727,6 +3818,7 @@ static HRESULT xuser_signed_request_cancellable( XUserHandle user, const char *m
             }
         }
         if ( SUCCEEDED( hr ) && cancel && cancel->load( std::memory_order_acquire ) ) hr = E_ABORT;
+        if ( require_current && !xuser_is_current_user( user ) ) hr = E_INVALIDARG;
     }
 
     free( methodW );
@@ -3771,7 +3863,8 @@ static HRESULT xsts_authorize( XUserHandle user, const char *relyingParty, BOOL 
 
 static HRESULT xsts_authorize_privilege( XUserHandle user, const char *relyingParty, BOOL title, char **auth,
                                          XUserPrivilege privilege, BOOLEAN *granted, bool presence, UINT64 *expires,
-                                         const std::atomic<bool> *cancel, BYTE ( *verifiedPrivileges )[256] )
+                                         const std::atomic<bool> *cancel, BYTE ( *verifiedPrivileges )[256],
+                                         bool require_current )
 {
     static const char url[] = "https://xsts.auth.xboxlive.com/xsts/authorize";
     IJsonObject *object = NULL, *claims = NULL, *identity = NULL;
@@ -3814,8 +3907,14 @@ static HRESULT xsts_authorize_privilege( XUserHandle user, const char *relyingPa
 
     if ( FAILED( hr = xuser_signed_request_cancellable( user, "POST", url, NULL,
                                                         "x-xbl-contract-version: 1\r\nContent-Type: application/json\r\n",
-                                                        body, strlen( body ), &status, &buffer, &bufferSize, cancel ) ) )
+                                                        body, strlen( body ), &status, &buffer, &bufferSize, cancel, 0,
+                                                        nullptr, true, require_current ) ) )
         goto cleanup;
+    if ( require_current && !xuser_is_current_user( user ) )
+    {
+        hr = E_INVALIDARG;
+        goto cleanup;
+    }
     if ( status != 200 )
     {
         auth_rejection_metadata(relyingParty, status, buffer, bufferSize);
@@ -3861,6 +3960,11 @@ static HRESULT xsts_authorize_privilege( XUserHandle user, const char *relyingPa
         prv_text = WindowsGetStringRawBuffer( prv, &prv_len );
         if ( FAILED( hr = privilege_claim( xid_text, xid_len, user->xuid, prv_text, prv_len, privilege, granted ) ) )
             goto cleanup;
+        if ( require_current && !xuser_is_current_user( user ) )
+        {
+            hr = E_INVALIDARG;
+            goto cleanup;
+        }
         hr = verifiedPrivileges ? parse_privileges( user->xuid, xid_text, xid_len, prv_text, prv_len, *verifiedPrivileges )
                                 : user->CachePrivileges( xid_text, xid_len, prv_text, prv_len );
         if ( FAILED( hr ) ) goto cleanup;

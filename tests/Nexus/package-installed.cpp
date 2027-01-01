@@ -154,6 +154,10 @@ int main()
     CHECK("no-registration-replay", !dispatch(s, 1300) && !s.calls);
     fixture(2, FALSE);
     CHECK("incomplete-not-installed", !dispatch(s, 1300) && !s.calls);
+    file(L"dlc2", L"layout_00000002-1111-2222-3333-444444444444.xml",
+         "<Package><Chunk Id='1000'><FileGroup SourcePath='.' Include='*.bin' Exclude='skip.bin'/></Chunk></Package>");
+    file(L"dlc2", L"skip.bin", "excluded");
+    CHECK("excluded-file-not-installed", !dispatch(s, 1300) && !s.calls);
     file(L"dlc2", L"payload.bin", "synthetic content");
     CHECK("completed-arrival", dispatch(s, 3000) && s.calls == 1);
     CHECK("no-duplicate", !dispatch(s, 1300) && s.calls == 1);

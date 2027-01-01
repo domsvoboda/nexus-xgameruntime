@@ -238,6 +238,9 @@ HRESULT WINAPI XGameUiImpl::XGameUiShowMessageDialogAsync( XAsyncBlock *async, c
     }
     catch ( const std::bad_alloc & ) { return E_OUTOFMEMORY; }
     if ( state->labels[def].empty() ) return E_INVALIDARG;
+    HRESULT customResult = custom::begin( async, &message_dialog_identity, custom::Kind::Message,
+        { titleText, contentText, firstButtonText, secondButtonText, thirdButtonText }, defaultButton, cancelButton );
+    if ( customResult != S_FALSE ) return customResult;
     state->default_button = def;
     state->cancel_button = cancel;
     HRESULT hr = QueryApiImpl( CLSID_XThreadingImpl, IID_IXThreadingImpl, reinterpret_cast<void **>( &state->threading ) );

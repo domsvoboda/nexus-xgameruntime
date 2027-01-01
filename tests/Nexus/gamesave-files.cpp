@@ -111,8 +111,22 @@ int main( int argc, char **argv )
     CHECK( "queue", SUCCEEDED( ( threads )->XTaskQueueCreate( XTaskQueueDispatchMode::Manual,
                                                               XTaskQueueDispatchMode::Manual, &queue ) ) );
     block.queue = queue;
-    CHECK( "null-user", ( saves )->XGameSaveFilesGetFolderWithUiAsync( NULL, scid, &block ) == E_INVALIDARG );
-    CHECK( "invalid-scid", ( saves )->XGameSaveFilesGetFolderWithUiAsync( user, "../escape", &block ) == E_INVALIDARG );
+    XAsyncBlock nullBlock{ 0 }, invalidBlock{ 0 };
+    nullBlock.queue = invalidBlock.queue = queue;
+    const HRESULT noUser = HRESULT_FROM_WIN32( ERROR_NO_SUCH_LOGON_SESSION );
+    char rejected[2048]{};
+    CHECK( "null-user", ( saves )->XGameSaveFilesGetFolderWithUiAsync( NULL, scid, &nullBlock ) == S_OK );
+    CHECK( "invalid-scid", ( saves )->XGameSaveFilesGetFolderWithUiAsync( user, "../escape", &invalidBlock ) == S_OK );
+    CHECK( "null-user-completion",
+           ( threads )->XTaskQueueDispatch( queue, XTaskQueuePort::Work, 0 ) &&
+               ( threads )->XAsyncGetStatus( &nullBlock, FALSE ) == noUser &&
+               ( saves )->XGameSaveFilesGetFolderWithUiResult( &nullBlock, sizeof( rejected ), rejected ) ==
+                   noUser );
+    CHECK( "invalid-scid-completion",
+           ( threads )->XTaskQueueDispatch( queue, XTaskQueuePort::Work, 0 ) &&
+               ( threads )->XAsyncGetStatus( &invalidBlock, FALSE ) == E_INVALIDARG &&
+               ( saves )->XGameSaveFilesGetFolderWithUiResult( &invalidBlock, sizeof( rejected ), rejected ) ==
+                   E_INVALIDARG );
     CHECK( "begin", SUCCEEDED( ( saves )->XGameSaveFilesGetFolderWithUiAsync( user, scid, &block ) ) );
     ULONGLONG start = GetTickCount64();
     CHECK( "work-dispatch", ( threads )->XTaskQueueDispatch( queue, XTaskQueuePort::Work, 0 ) );
@@ -153,9 +167,19 @@ int main( int argc, char **argv )
     CHECK( "unicode-file",
            file != INVALID_HANDLE_VALUE && WriteFile( file, "test", 4, &written, NULL ) && written == 4 );
     if ( file != INVALID_HANDLE_VALUE ) CloseHandle( file );
-    INT64 quota = 0;
+    INT64 quota = 123;
+    CHECK( "missing-user-quota",
+           saves->XGameSaveFilesGetRemainingQuota( nullptr, scid, &quota ) ==
+                   HRESULT_FROM_WIN32( ERROR_NO_SUCH_LOGON_SESSION ) &&
+               quota == 0 );
     CHECK( "actual-quota", SUCCEEDED( ( saves )->XGameSaveFilesGetRemainingQuota( user, scid, &quota ) ) &&
                                quota == 256LL * 1024 * 1024 - 4 );
+    {
+        XGameSaveProviderHandle connected = nullptr;
+        CHECK( "file-provider-rejects-connected-family",
+               saves->XGameSaveInitializeProvider( user, scid, FALSE, &connected ) == ( HRESULT )0x8083000F &&
+                   !connected );
+    }
     swprintf( child, 2048, L"%ls\\ignored.txt", wide );
     file = CreateFileW( child, GENERIC_WRITE, 0, NULL, CREATE_NEW, 0, NULL );
     if ( file != INVALID_HANDLE_VALUE )

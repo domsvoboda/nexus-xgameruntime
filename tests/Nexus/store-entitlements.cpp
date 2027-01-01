@@ -13,10 +13,15 @@
 #include <libxml/parser.h>
 #include <libxml/tree.h>
 #include "../../src/private.h"
+#include "../../src/System/Threading/SizedResult.h"
 #include <xstore.h>
 #include <wincrypt.h>
 #include <bcrypt.h>
 #include <xpackage.h>
+
+#ifndef LM_E_CONTENT_NOT_OWNED
+#define LM_E_CONTENT_NOT_OWNED _HRESULT_TYPEDEF_( 0x803F8001L )
+#endif
 
 const char *storeId = "B00000000001";
 static HANDLE bridge_started, bridge_gate;
@@ -34,11 +39,19 @@ static HRESULT WINAPI FixtureQueryApiImpl( REFCLSID clsid, REFIID iid, void **ou
     }
     return runtime_query( clsid, iid, out );
 }
+static UINT64 fixture_user_xuid = 1;
 UINT64 xuser_get_xuid( XUserHandle user )
 {
-    return 1;
+    ( void )user;
+    return fixture_user_xuid;
 }
 static UINT64 fixture_account_generation = 1;
+static LONG mount_epoch = 1, switch_before_receipt;
+HRESULT xuser_current_account_epoch( UINT64 *epoch )
+{
+    *epoch = InterlockedCompareExchange( &mount_epoch, 0, 0 );
+    return S_OK;
+}
 static const char fixture_store_account[] = "S000000000000001";
 static const char fixture_xbox_account[] = "X000000000000001";
 static const char fixture_session_binding[] = "license:fixture:";
@@ -95,6 +108,7 @@ static ULONGLONG FixturePublicTick()
 static store_collection_metadata preview_collection{};
 HRESULT xodus_store_license_body( const char **ids, SIZE_T count, const char *nonce, char **out, BOOL )
 {
+    if ( InterlockedExchange( &switch_before_receipt, 0 ) ) InterlockedIncrement( &mount_epoch );
     if ( certificate_mode ) { certificate_nonce = nonce; certificate_nonces.emplace_back( nonce ); }
     *out = strdup( "synthetic" );
     return *out ? S_OK : E_OUTOFMEMORY;
@@ -263,6 +277,40 @@ HRESULT xpackage_query_content_store( const char *identifier, SIZE_T size, char 
 #include "../../src/System/Store/CanAcquireLicense.h"
 #include "../../src/System/Store/AssociatedProducts.h"
 #include "../../src/System/Store/AddonLicense.h"
+static ULONGLONG update_tick;
+// The actual async provider runs against a two-request bridge and virtual clock.
+// Hold the DLC response until the caller has observed the pending operation.
+static DWORD update_remaining[2];
+static LONG *update_cancel;
+static HRESULT update_result;
+static bool update_aborted;
+HRESULT xodus_store_package_updates_xml( const char *request, SIZE_T length, char **response, UINT16 *size,
+                                         DWORD remaining, LONG *canceled )
+{
+    if ( !canceled || canceled != update_cancel || length != strlen( request ) ) return E_INVALIDARG;
+    if ( strstr( request, "B00000000001" ) )
+    {
+        update_remaining[0] = remaining;
+        update_tick += 55000;
+    }
+    else if ( strstr( request, "D00000000002" ) )
+    {
+        update_remaining[1] = remaining;
+        SetEvent( bridge_started );
+        if ( WaitForSingleObject( bridge_gate, 3000 ) != WAIT_OBJECT_0 ) return E_FAIL;
+        update_aborted = InterlockedCompareExchange( canceled, 0, 0 ) != 0;
+        if ( FAILED( update_result ) ) return update_result;
+    }
+    else return E_UNEXPECTED;
+    *response = strdup( "<Response><HResult>0</HResult><Checked>true</Checked><Count>0</Count></Response>" );
+    if ( !*response ) return E_OUTOFMEMORY;
+    *size = static_cast<UINT16>( strlen( *response ) );
+    return S_OK;
+}
+
+#define GetTickCount64() update_tick
+#include "../../src/System/Store/PackageUpdates.h"
+#undef GetTickCount64
 #include "../../src/System/Store/StoreLicenseProjection.h"
 
 static unsigned checks, failures, callbacks, enumerated;
@@ -1174,6 +1222,36 @@ static DWORD WINAPI wait_test_unregister( void *arg )
     return 0;
 }
 
+static void test_store_context_profile( void )
+{
+    XStoreContextHandle store = NULL;
+    UINT64 xuid = 1, serial = 0;
+
+    /* On PC XStoreCreateContext ignores the XUser argument. A title handle
+     * whose profile is absent or names another Xbox account must not reject
+     * or rebind the store context; the signed-in Store account is separate. */
+    fixture_user_xuid = 0;
+    CHECK( "store-context-ignores-missing-profile", entitled_store_create( ( XUserHandle )1, &store ) == S_OK && store );
+    if ( store )
+    {
+        CHECK( "store-context-missing-profile-not-bound",
+               entitled_store_identity( store, &xuid, &serial ) == S_OK && !xuid && serial );
+        entitled_store_close( store );
+        store = NULL;
+    }
+    fixture_user_xuid = 777;
+    xuid = 1;
+    CHECK( "store-context-ignores-different-profile", entitled_store_create( ( XUserHandle )2, &store ) == S_OK && store );
+    if ( store )
+    {
+        CHECK( "store-context-different-profile-not-bound",
+               entitled_store_identity( store, &xuid, &serial ) == S_OK && !xuid && serial );
+        entitled_store_close( store );
+        store = NULL;
+    }
+    fixture_user_xuid = 1;
+}
+
 static void test_package_licenses( void )
 {
     IXThreadingImpl *threads = NULL;
@@ -1211,11 +1289,11 @@ static void test_package_licenses( void )
     proof.proof_until = time( NULL ) + 60;
     product.isInUserCollection = FALSE;
     CHECK( "license-unowned-no-grant",
-           package_license_from_snapshot( &proof, product.storeId, threads, &license ) == E_ACCESSDENIED && !license );
+           package_license_from_snapshot( &proof, product.storeId, threads, &license ) == LM_E_CONTENT_NOT_OWNED && !license );
     product.isInUserCollection = TRUE;
     product.hasDigitalDownload = FALSE;
     CHECK( "license-no-package-no-grant",
-           package_license_from_snapshot( &proof, product.storeId, threads, &license ) == E_ACCESSDENIED );
+           package_license_from_snapshot( &proof, product.storeId, threads, &license ) == LM_E_CONTENT_NOT_OWNED );
     CHECK( "durable-no-package-proof-grant",
            durable_license_from_snapshot( &proof, product.storeId, threads, &license ) == S_OK && license );
     if ( license )
@@ -1238,44 +1316,44 @@ static void test_package_licenses( void )
     proof.proof_until = time( NULL ) + 60;
     sku.isTrial = TRUE;
     CHECK( "durable-trial-no-grant",
-           durable_license_from_snapshot( &proof, product.storeId, threads, &license ) == E_ACCESSDENIED && !license );
+           durable_license_from_snapshot( &proof, product.storeId, threads, &license ) == LM_E_CONTENT_NOT_OWNED && !license );
     sku.isTrial = FALSE;
     sku.isInUserCollection = FALSE;
     CHECK( "durable-unowned-sku-no-grant",
-           durable_license_from_snapshot( &proof, product.storeId, threads, &license ) == E_ACCESSDENIED && !license );
+           durable_license_from_snapshot( &proof, product.storeId, threads, &license ) == LM_E_CONTENT_NOT_OWNED && !license );
     sku.isInUserCollection = TRUE;
     product.isInUserCollection = FALSE;
     CHECK( "durable-unowned-product-no-grant",
-           durable_license_from_snapshot( &proof, product.storeId, threads, &license ) == E_ACCESSDENIED && !license );
+           durable_license_from_snapshot( &proof, product.storeId, threads, &license ) == LM_E_CONTENT_NOT_OWNED && !license );
     product.isInUserCollection = TRUE;
     CHECK( "durable-wrong-product-no-grant",
-           durable_license_from_snapshot( &proof, "B00000000002", threads, &license ) == E_ACCESSDENIED && !license );
+           durable_license_from_snapshot( &proof, "B00000000002", threads, &license ) == LM_E_CONTENT_NOT_OWNED && !license );
     sku.collectionData.endDate = -1;
     CHECK( "durable-negative-expiry-no-grant",
-           durable_license_from_snapshot( &proof, product.storeId, threads, &license ) == E_ACCESSDENIED && !license );
+           durable_license_from_snapshot( &proof, product.storeId, threads, &license ) == LM_E_CONTENT_NOT_OWNED && !license );
     sku.collectionData.endDate = time( NULL ) - 1;
     CHECK( "durable-expired-sku-no-grant",
-           durable_license_from_snapshot( &proof, product.storeId, threads, &license ) == E_ACCESSDENIED && !license );
+           durable_license_from_snapshot( &proof, product.storeId, threads, &license ) == LM_E_CONTENT_NOT_OWNED && !license );
     sku.collectionData.endDate = time( NULL ) + 3600;
     product.hasDigitalDownload = TRUE;
     product.productKind = XStoreProductKind::Game;
     CHECK( "durable-base-no-grant",
-           durable_license_from_snapshot( &proof, product.storeId, threads, &license ) == E_ACCESSDENIED && !license );
+           durable_license_from_snapshot( &proof, product.storeId, threads, &license ) == LM_E_CONTENT_NOT_OWNED && !license );
     CHECK( "license-base-not-durable",
-           package_license_from_snapshot( &proof, product.storeId, threads, &license ) == E_ACCESSDENIED );
+           package_license_from_snapshot( &proof, product.storeId, threads, &license ) == LM_E_CONTENT_NOT_OWNED );
     product.productKind = XStoreProductKind::Durable;
     sku.isTrial = TRUE;
     CHECK( "license-trial-not-full",
-           package_license_from_snapshot( &proof, product.storeId, threads, &license ) == E_ACCESSDENIED );
+           package_license_from_snapshot( &proof, product.storeId, threads, &license ) == LM_E_CONTENT_NOT_OWNED );
     sku.isTrial = FALSE;
     CHECK( "license-wrong-product",
-           package_license_from_snapshot( &proof, "B00000000002", threads, &license ) == E_ACCESSDENIED );
+           package_license_from_snapshot( &proof, "B00000000002", threads, &license ) == LM_E_CONTENT_NOT_OWNED );
     sku.collectionData.endDate = time( NULL );
     CHECK( "license-expired-sku",
-           package_license_from_snapshot( &proof, product.storeId, threads, &license ) == E_ACCESSDENIED );
+           package_license_from_snapshot( &proof, product.storeId, threads, &license ) == LM_E_CONTENT_NOT_OWNED );
     sku.collectionData.endDate = -1;
     CHECK( "license-negative-expiry",
-           package_license_from_snapshot( &proof, product.storeId, threads, &license ) == E_ACCESSDENIED );
+           package_license_from_snapshot( &proof, product.storeId, threads, &license ) == LM_E_CONTENT_NOT_OWNED );
     sku.collectionData.endDate = time( NULL ) + 3600;
     CHECK( "license-fixture",
            package_license_from_snapshot( &proof, product.storeId, threads, &license ) == S_OK && license );
@@ -1294,6 +1372,11 @@ static void test_package_licenses( void )
                package_license_provider( XAsyncOp::GetResult, &data ) == E_INVALIDARG && acquired.license == license );
         data.buffer = &result;
         data.bufferSize = sizeof( result );
+        acquired.account = { 2, xuser_current_account_epoch };
+        result = nullptr;
+        CHECK( "mount-stale-proof-no-transfer", package_license_provider( XAsyncOp::GetResult, &data ) == E_ACCESSDENIED &&
+               !result && acquired.license == license );
+        acquired.account.expected = 1;
         CHECK( "license-provider-result-transfer", package_license_provider( XAsyncOp::GetResult, &data ) == S_OK &&
                                                        result == license && !acquired.license );
         CHECK( "license-provider-result-once", package_license_provider( XAsyncOp::GetResult, &data ) == E_INVALIDARG );
@@ -1438,6 +1521,37 @@ static void test_package_licenses( void )
         while ( bridge_active && GetTickCount64() - start < 2000 )
             Sleep( 1 );
         CHECK( "license-failed-worker-finishes", !bridge_active );
+    }
+    // The title has already resolved its DLC. Force a switch after the
+    // package lookup, just before the bridge, or while the reply is held.
+    enum { current, queued, dispatch, pending };
+    for ( int mode = current; mode <= pending; ++mode )
+    {
+        ResetEvent( bridge_started );
+        ResetEvent( bridge_gate );
+        callbacks = 0;
+        block = {};
+        block.queue = queue;
+        block.callback = complete;
+        CHECK( "mount-license-context", entitled_store_create( NULL, &store ) == S_OK );
+        UINT64 epoch;
+        xuser_current_account_epoch( &epoch );
+        CHECK( "mount-license-begin", package_license_begin( store, "00000001111122223333444444444444", &block, epoch ) == S_OK );
+        if ( mode == queued ) InterlockedIncrement( &mount_epoch );
+        if ( mode == dispatch ) InterlockedExchange( &switch_before_receipt, 1 );
+        CHECK( "mount-license-work", threads->XTaskQueueDispatch( queue, XTaskQueuePort::Work, 2000 ) );
+        if ( mode == current || mode == pending )
+            CHECK( "mount-license-in-flight", WaitForSingleObject( bridge_started, 2000 ) == WAIT_OBJECT_0 );
+        if ( mode == pending ) InterlockedIncrement( &mount_epoch );
+        SetEvent( bridge_gate );
+        dispatch_until_complete( threads, queue, &block );
+        CHECK( "mount-license-admission", ( WaitForSingleObject( bridge_started, 0 ) == WAIT_OBJECT_0 ) ==
+                                         ( mode == current || mode == pending ) );
+        const HRESULT expected = mode == current ? E_FAIL : E_ACCESSDENIED;
+        CHECK( "mount-license-status", callbacks == 1 && threads->XAsyncGetStatus( &block, FALSE ) == expected );
+        result = ( void * )1;
+        CHECK( "mount-license-no-handle", package_license_result( &block, &result ) == expected && !result );
+        entitled_store_close( store );
     }
 done:
     if ( immediate ) ( threads )->XTaskQueueCloseHandle( immediate );
@@ -2850,10 +2964,13 @@ static void test_current_game_closed_handle_result( HCRYPTPROV, const char *, PC
         ExitProcess( 1 );
     }
     CHECK( "current-closed-worker-success", operation.threads->XAsyncGetStatus( &operation.block, FALSE ) == S_OK );
-    CHECK( "current-closed-null-buffer-retained", operation.threads->XAsyncGetResult( &operation.block,
-        &entitled_game_identity, sizeof( result ), nullptr, nullptr ) == E_INVALIDARG );
-    CHECK( "current-closed-small-buffer-retained", operation.threads->XAsyncGetResult( &operation.block,
-        &entitled_game_identity, sizeof( result ) - 1, &result, nullptr ) == E_NOT_SUFFICIENT_BUFFER );
+    SIZE_T required = 0;
+    CHECK( "current-closed-result-size", operation.threads->XAsyncGetResultSize( &operation.block, &required ) == S_OK &&
+           required == sizeof( result ) );
+    CHECK( "current-closed-null-buffer-retained", nexus::ReadWithCapacity( operation.threads, &operation.block,
+        &entitled_game_identity, required, sizeof( result ), nullptr, nullptr ) == E_INVALIDARG );
+    CHECK( "current-closed-small-buffer-retained", nexus::ReadWithCapacity( operation.threads, &operation.block,
+        &entitled_game_identity, required, sizeof( result ) - 1, &result, nullptr ) == E_NOT_SUFFICIENT_BUFFER );
     CHECK( "current-closed-wrong-family-retained", operation.threads->XAsyncGetResult( &operation.block,
         &entitled_identity, sizeof( result ), &result, nullptr ) == E_INVALIDARG );
     const char *original_parent = storeId;
@@ -3362,6 +3479,14 @@ static void test_associated_cases( void )
 static void test_associated_paging( void )
 {
     struct entitled_snapshot *snapshot = NULL;
+    const char *ids[]{ "B00000000002" };
+    auto listing = associated_metadata( { associated_catalog_product( ids[0], "Windows.Desktop", "License" ) } );
+    CHECK( "purchase-license-only", catalog_parse( (BYTE *)listing.data(), listing.size(), ids, 1, 31, nullptr, 0, &snapshot ) == S_OK &&
+           snapshot && snapshot->count && snapshot->products[0].skus[0].availabilitiesCount == 1 && !snapshot->offers );
+    if ( snapshot ) entitled_snapshot_release( snapshot );
+    listing = associated_metadata( { associated_catalog_product( ids[0], "Windows.Desktop", "Purchase" ) } );
+    listing.insert( listing.find( "\"ClientConditions\"" ), "\"EligibilityPredicateIds\":42," );
+    CHECK( "purchase-broken-restriction", FAILED( catalog_parse( (BYTE *)listing.data(), listing.size(), ids, 1, 31, nullptr, 0, &snapshot ) ) && !snapshot );
     std::vector<std::string> pages = { associated_lookup( { "B00000000002", "B00000000003" }, false, 2 ) };
     std::string metadata = associated_metadata( {
         associated_catalog_product( "B00000000002", "Windows.Desktop", "Purchase" ),
@@ -3375,6 +3500,19 @@ static void test_associated_paging( void )
     page->size = 1;
     page->next = entitled_pages;
     entitled_pages = page;
+    const auto first = snapshot->products[0].skus[0].availabilities[0];
+    const auto second = snapshot->products[1].skus[0].availabilities[0];
+    CHECK( "purchase-live-page-only", catalog_purchasable( first ) && !catalog_purchasable( second ) );
+    auto other = first;
+    other.availabilityId = "A00000000001";
+    CHECK( "purchase-no-string-match", !catalog_purchasable( other ) );
+    other = first;
+    other.price.price = 0;
+    CHECK( "purchase-no-tampered-price", !catalog_purchasable( other ) );
+    auto expiry = snapshot->valid_until;
+    snapshot->valid_until = 1;
+    CHECK( "purchase-no-expired-page", !catalog_purchasable( first ) );
+    snapshot->valid_until = expiry;
     enumerated = 0;
     CHECK( "associated-page1", entitled_enumerate( page, NULL, enumerate ) == S_OK && enumerated == 1 );
     CHECK( "associated-page1-more", entitled_has_more( page ) );
@@ -3390,6 +3528,7 @@ static void test_associated_paging( void )
     callbacks = 0;
     CHECK( "associated-next-begin", entitled_next( page, &block ) == S_OK );
     entitled_page_close( page );
+    CHECK( "purchase-closed-page", !catalog_purchasable( first ) );
     CHECK( "associated-next-work", ( threads )->XTaskQueueDispatch( queue, XTaskQueuePort::Work, 0 ) );
     dispatch_until_complete( threads, queue, &block );
     XStoreProductQueryHandle next = NULL;
@@ -3397,6 +3536,7 @@ static void test_associated_paging( void )
     if ( next )
     {
         enumerated = 0;
+        CHECK( "purchase-next-page", catalog_purchasable( second ) && !catalog_purchasable( first ) );
         CHECK( "associated-page2", entitled_enumerate( next, NULL, enumerate ) == S_OK && enumerated == 1 );
         CHECK( "associated-page2-end", !entitled_has_more( next ) );
         entitled_page_close( next );
@@ -3422,6 +3562,26 @@ static void test_associated_async( void )
     CHECK( "associated-forstore-null", associated_store_begin( store, NULL, 31, 10, &block ) == E_INVALIDARG );
     CHECK( "associated-foreign-root", associated_store_begin( store, "B00000000009", 31, 10, &block ) == E_NOTIMPL );
     CHECK( "associated-foreign-no-request", associated_public_paths.empty() );
+    memcpy( entitled_related[entitled_related_count++], "B00000000009", 13 );
+    associated_mode = certificate_mode = associated_metadata_pending = true;
+    associated_lookup_pages = { associated_lookup( { "B00000000002" }, false, 1, "B00000000009" ) };
+    associated_metadata_body = associated_metadata( { associated_catalog_product( "B00000000002", "Windows.Desktop", "Purchase" ) } );
+    block.queue = queue;
+    block.callback = complete;
+    callbacks = 0;
+    HRESULT related = associated_store_begin( store, "B00000000009", 31, 10, &block );
+    CHECK( "associated-related-start", related == S_OK );
+    if ( SUCCEEDED( related ) )
+    {
+        threads->XTaskQueueDispatch( queue, XTaskQueuePort::Work, 0 );
+        dispatch_until_complete( threads, queue, &block );
+        XStoreProductQueryHandle handle = nullptr;
+        CHECK( "associated-related-result", catalog_result( &block, &handle, &associated_store_identity ) == S_OK && handle &&
+               !associated_public_paths.empty() && associated_public_paths[0].find( L"B00000000009" ) != std::wstring::npos );
+        if ( handle ) entitled_page_close( handle );
+    }
+    --entitled_related_count;
+    associated_mode = false;
     entitled_store_close( store );
     for ( unsigned mode = 0; mode < 2; ++mode )
     {
@@ -3644,9 +3804,203 @@ static void test_prefetch_helpers()
     xstore_prefetch_state.bound_generation = 0;
 }
 
+static void test_update_worker( const store_update_list &list )
+{
+    IXThreadingImpl *threads = nullptr;
+    XTaskQueueHandle queue = nullptr;
+    CHECK( "updates-threading", FixtureQueryApiImpl( CLSID_XThreadingImpl, IID_IXThreadingImpl,
+                                                    ( void ** )&threads ) == S_OK && threads );
+    if ( !threads ) return;
+    CHECK( "updates-queue", threads->XTaskQueueCreate( XTaskQueueDispatchMode::Manual,
+                                                      XTaskQueueDispatchMode::Manual, &queue ) == S_OK );
+    for ( HRESULT expected : { S_OK, E_ACCESSDENIED, HRESULT_FROM_WIN32( ERROR_TIMEOUT ), E_ABORT } )
+    {
+        auto *context = static_cast<store_updates_context *>( calloc( 1, sizeof( store_updates_context ) ) );
+        UINT64 xuid;
+        XAsyncBlock block{};
+        block.queue = queue;
+        block.callback = complete;
+        context->refs = 2; // Hold a test reference until the worker and provider have drained.
+        context->threading = threads;
+        threads->AddRef();
+        context->packages = list;
+        CHECK( "updates-context", entitled_store_create( nullptr, &context->store ) == S_OK &&
+               entitled_store_identity( context->store, &xuid, &context->serial ) == S_OK );
+        callbacks = 0;
+        ResetEvent( bridge_started );
+        ResetEvent( bridge_gate );
+        update_tick = 100;
+        update_remaining[0] = update_remaining[1] = 0;
+        update_cancel = &context->canceled;
+        update_aborted = false;
+        update_result = expected == S_OK ? S_OK : E_ACCESSDENIED;
+        CHECK( "updates-begin", threads->XAsyncBegin( &block, context, store_updates_identity, "updates",
+                                                      store_updates_provider ) == S_OK );
+        CHECK( "updates-dispatch", threads->XTaskQueueDispatch( queue, XTaskQueuePort::Work, 0 ) );
+        CHECK( "updates-in-flight", WaitForSingleObject( bridge_started, 2000 ) == WAIT_OBJECT_0 &&
+               threads->XAsyncGetStatus( &block, FALSE ) == E_PENDING );
+        CHECK( "updates-shared-budget", update_remaining[0] == 60000 && update_remaining[1] == 5000 );
+        if ( expected == HRESULT_FROM_WIN32( ERROR_TIMEOUT ) ) update_tick += 5000;
+        if ( expected == E_ABORT )
+        {
+            threads->XAsyncCancel( &block );
+            CHECK( "updates-cancel-pending", threads->XAsyncGetStatus( &block, FALSE ) == E_ABORT );
+        }
+        SetEvent( bridge_gate );
+        dispatch_until_complete( threads, queue, &block );
+        CHECK( "updates-terminal", threads->XAsyncGetStatus( &block, FALSE ) == expected );
+        if ( expected == S_OK )
+            CHECK( "updates-empty-result", threads->XAsyncGetResult( &block, store_updates_identity, 0, nullptr, nullptr ) == S_OK );
+        const auto limit = GetTickCount64() + 2000;
+        while ( InterlockedCompareExchange( &context->refs, 0, 0 ) > 1 && GetTickCount64() < limit ) Sleep( 1 );
+        CHECK( "updates-drained", context->refs == 1 && update_aborted == ( expected == E_ABORT ) );
+        threads->XTaskQueueDispatch( queue, XTaskQueuePort::Completion, 0 );
+        CHECK( "updates-once", callbacks == 1 );
+        entitled_store_close( context->store );
+        store_updates_release( context );
+    }
+    callbacks = 0;
+    ResetEvent( bridge_started );
+    ResetEvent( bridge_gate );
+    threads->XTaskQueueCloseHandle( queue );
+    threads->Release();
+}
+
+static void test_dlc_updates()
+{
+    struct Packages {
+        HRESULT content_status = S_OK;
+        bool duplicate = false;
+        HRESULT XPackageEnumeratePackages( XPackageKind kind, XPackageEnumerationScope scope, void *arg,
+                                           XPackageEnumerationCallback *callback )
+        {
+            if ( scope != XPackageEnumerationScope::ThisOnly && scope != XPackageEnumerationScope::ThisAndRelated ) return E_INVALIDARG;
+            XPackageDetails row{};
+            row.kind = kind;
+            row.packageIdentifier = kind == XPackageKind::Game ? "00000001111122223333444444444444" : "00000002111122223333444444444444";
+            row.storeId = kind == XPackageKind::Game ? "B00000000001" : "D00000000002";
+            row.version.major = kind == XPackageKind::Game ? 3 : 1;
+            callback( arg, &row );
+            if ( duplicate ) callback( arg, &row );
+            return kind == XPackageKind::Game ? S_OK : content_status;
+        }
+    } packages;
+    store_update_list list{};
+    CHECK( "updates-includes-content", store_updates_collect( &packages, list ) == S_OK && list.count == 2 );
+    for ( HRESULT dlc : { S_OK, E_NOTIMPL, E_ACCESSDENIED, E_FAIL } )
+    {
+        unsigned calls = 0;
+        auto hr = store_updates_check( list, [&]( const char *request, SIZE_T length ) -> HRESULT {
+            ++calls;
+            if ( length != strlen( request ) ) return E_INVALIDARG;
+            if ( strstr( request, "B00000000001" ) && strstr( request, ">3.0.0.0<" ) ) return S_OK;
+            if ( strstr( request, "D00000000002" ) && strstr( request, ">1.0.0.0<" ) ) return dlc;
+            return E_UNEXPECTED;
+        } );
+        CHECK( "updates-preserve-dlc-status", calls == 2 && hr == dlc );
+    }
+    test_update_worker( list );
+    char game[13];
+    CHECK( "catalog-game-lookup", catalog_related_game( &packages, "00000001111122223333444444444444", game ) == S_OK &&
+           !strcmp( game, "B00000000001" ) );
+    CHECK( "catalog-game-absent", catalog_related_game( &packages, "00000002111122223333444444444444", game ) == E_GAMEPACKAGE_NO_PACKAGE_IDENTIFIER );
+    const char *ids[]{ "00000002111122223333444444444444", "00000002111122223333444444444444", "00000003111122223333444444444444" };
+    list = {};
+    CHECK( "updates-specific-dlc", store_updates_select( &packages, list, ids, 2 ) == S_OK && list.count == 1 &&
+           !strcmp( list.items[0].store, "D00000000002" ) && list.items[0].version.major == 1 );
+    list = {};
+    CHECK( "updates-specific-no-omission", store_updates_select( &packages, list, ids, 3 ) == E_GAMEPACKAGE_NO_PACKAGE_IDENTIFIER );
+    list = {};
+    packages.duplicate = true;
+    CHECK( "catalog-game-conflict", FAILED( catalog_related_game( &packages, "00000001111122223333444444444444", game ) ) );
+    CHECK( "updates-specific-ambiguous", FAILED( store_updates_select( &packages, list, ids, 1 ) ) );
+    packages.duplicate = false;
+    list = {};
+    ids[0] = "D00000000002";
+    CHECK( "updates-specific-store-not-package", store_updates_select( &packages, list, ids, 1 ) == E_GAMEPACKAGE_NO_PACKAGE_IDENTIFIER );
+    for ( auto response : { "<Response><HResult>0</HResult><Checked>true</Checked><Count>0</Count><Count>1</Count></Response>",
+                            "<Response><HResult>1</HResult><Checked>true</Checked><Count>0</Count></Response>",
+                            "<Response><HResult>0</HResult><Checked>false</Checked><Count>0</Count></Response>",
+                            "<Response><HResult>0</HResult><Checked>true</Checked><Count>1</Count></Response>",
+                            "<Wrong><HResult>0</HResult><Checked>true</Checked><Count>0</Count></Wrong>" } )
+        CHECK( "updates-unverified-not-empty", FAILED( store_updates_response( response, strlen( response ) ) ) );
+    list = {};
+    packages.content_status = E_FAIL;
+    CHECK( "updates-enumeration-failure", store_updates_collect( &packages, list ) == E_FAIL );
+}
+
+static void test_dlc_market_and_skus()
+{
+    char market[16];
+    SetEnvironmentVariableA( "NEXUS_STORE_MARKET", "CZ" );
+    CHECK( "dlc-configured-market", store_market( market ) == S_OK && !strcmp( market, "CZ" ) );
+    SetEnvironmentVariableA( "NEXUS_STORE_MARKET", "GB<x>" );
+    CHECK( "dlc-invalid-market", store_market( market ) == E_INVALIDARG );
+    SetEnvironmentVariableA( "NEXUS_STORE_MARKET", nullptr );
+
+    XStoreProduct products[3]{};
+    XStoreSku skus[4]{};
+    for ( auto &sku : skus )
+    {
+        sku.skuId = "0010";
+        sku.isInUserCollection = TRUE;
+        sku.collectionData.endDate = time( nullptr ) + 3600;
+    }
+    skus[2].skuId = "0020";
+    skus[2].isInUserCollection = FALSE;
+    products[0].storeId = storeId;
+    products[0].productKind = XStoreProductKind::Game;
+    products[0].isInUserCollection = products[0].hasDigitalDownload = TRUE;
+    products[0].skus = skus;
+    products[0].skusCount = 1;
+    products[1].storeId = "9PJFVMDM1QLT";
+    products[1].productKind = XStoreProductKind::Durable;
+    products[1].isInUserCollection = TRUE;
+    products[1].skus = skus + 1;
+    products[1].skusCount = 2;
+    products[1].inAppOfferToken = "one";
+    products[2] = products[1];
+    products[2].storeId = "9NTH8ZLDHJ4M";
+    products[2].isInUserCollection = FALSE;
+    products[2].skus = skus + 3;
+    products[2].skusCount = 1;
+    entitled_snapshot proof{};
+    proof.products = products;
+    proof.count = 3;
+    proof.proof_until = time( nullptr ) + 60;
+    UINT32 count;
+    UINT64 until;
+    XStoreAddonLicense *licenses = nullptr;
+    CHECK( "dlc-only-owned-sku", addon_licenses_from_snapshot( &proof, &licenses, &count, &until ) == S_OK &&
+           count == 1 && licenses && !strcmp( licenses[0].skuStoreId, "9PJFVMDM1QLT/0010" ) );
+    free( licenses );
+    skus[1].collectionData.endDate = time( nullptr ) - 1;
+    CHECK( "dlc-no-sibling-grant", addon_licenses_from_snapshot( &proof, &licenses, &count, &until ) == S_OK && !count && !licenses );
+}
+
 static void test_base_package_license();
 int main( int argc, char **argv )
 {
+    if ( argc == 2 && !strcmp( argv[1], "--launch-dlc-only" ) )
+    {
+        HMODULE dll = LoadLibraryA( "xgameruntime.dll" );
+        if ( !dll || !( runtime_query = reinterpret_cast<decltype( runtime_query )>( GetProcAddress( dll, "QueryApiImpl" ) ) ) ) return 2;
+        if ( FAILED( RoInitialize( RO_INIT_MULTITHREADED ) ) ) return 3;
+        bridge_started = CreateEventA( NULL, TRUE, FALSE, NULL );
+        bridge_gate = CreateEventA( NULL, TRUE, FALSE, NULL );
+        test_dlc_updates();
+        test_dlc_market_and_skus();
+        test_related_hints();
+        test_async( test_metadata() );
+        test_package_licenses();
+        test_durable_acquisition();
+        test_addon_licenses();
+        CloseHandle( bridge_started );
+        CloseHandle( bridge_gate );
+        RoUninitialize();
+        printf( "CHECKS %u FAILURES %u\n", checks, failures );
+        return failures ? 1 : 0;
+    }
     if ( argc == 2 && !strcmp( argv[1], "--current-game-lifetime-only" ) )
     {
         HMODULE dll = LoadLibraryA( "xgameruntime.dll" );
@@ -3717,6 +4071,7 @@ int main( int argc, char **argv )
             return 2;
         const auto init = RoInitialize( RO_INIT_MULTITHREADED );
         CHECK( "associated-winrt", SUCCEEDED( init ) );
+        test_public_catalog();
         test_associated_only();
         if ( SUCCEEDED( init ) ) RoUninitialize();
         printf( "CHECKS %u FAILURES %u\n", checks, failures );
@@ -3900,9 +4255,12 @@ int main( int argc, char **argv )
     test_current_game_license();
     test_public_catalog();
     test_public_catalog_async();
+    test_dlc_updates();
+    test_dlc_market_and_skus();
     test_related_hints();
     test_receipts();
     test_collection_metadata();
+    test_store_context_profile();
     test_async( test_metadata() );
     test_gameaddon_kind();
     test_package_licenses();
@@ -4026,29 +4384,29 @@ static void test_base_package_license()
     proof.proof_until = ( UINT64 )now + 120;
     product.isInUserCollection = FALSE;
     CHECK( "base-package-unowned-denied",
-           base_package_license_from_snapshot( &proof, product.storeId, threads, &license ) == E_ACCESSDENIED &&
+           base_package_license_from_snapshot( &proof, product.storeId, threads, &license ) == LM_E_CONTENT_NOT_OWNED &&
                !license );
     product.isInUserCollection = TRUE;
     product.productKind = XStoreProductKind::Durable;
     CHECK( "base-package-durable-rejected",
-           base_package_license_from_snapshot( &proof, product.storeId, threads, &license ) == E_ACCESSDENIED &&
+           base_package_license_from_snapshot( &proof, product.storeId, threads, &license ) == LM_E_CONTENT_NOT_OWNED &&
                !license );
     product.productKind = XStoreProductKind::Game;
     CHECK( "base-package-wrong-product-denied",
-           base_package_license_from_snapshot( &proof, "B00000000002", threads, &license ) == E_ACCESSDENIED &&
+           base_package_license_from_snapshot( &proof, "B00000000002", threads, &license ) == LM_E_CONTENT_NOT_OWNED &&
                !license );
     skus[0].isTrial = TRUE;
     CHECK( "base-package-trial-denied",
-           base_package_license_from_snapshot( &proof, product.storeId, threads, &license ) == E_ACCESSDENIED &&
+           base_package_license_from_snapshot( &proof, product.storeId, threads, &license ) == LM_E_CONTENT_NOT_OWNED &&
                !license );
     skus[0].isTrial = FALSE;
     skus[0].collectionData.endDate = now;
     CHECK( "base-package-expired-sku-denied",
-           base_package_license_from_snapshot( &proof, product.storeId, threads, &license ) == E_ACCESSDENIED &&
+           base_package_license_from_snapshot( &proof, product.storeId, threads, &license ) == LM_E_CONTENT_NOT_OWNED &&
                !license );
     skus[0].collectionData.endDate = -1;
     CHECK( "base-package-negative-expiry-denied",
-           base_package_license_from_snapshot( &proof, product.storeId, threads, &license ) == E_ACCESSDENIED &&
+           base_package_license_from_snapshot( &proof, product.storeId, threads, &license ) == LM_E_CONTENT_NOT_OWNED &&
                !license );
     skus[0].collectionData.endDate = now + 3600;
     CHECK( "base-package-game-granted",

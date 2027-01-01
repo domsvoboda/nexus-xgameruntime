@@ -85,11 +85,14 @@ using IVector_IJsonValue = ABI::Windows::Foundation::Collections::IVector<IJsonV
 #define WEB_E_JSON_VALUE_NOT_FOUND _HRESULT_TYPEDEF_(0x83750009)
 #endif
 
+#include "System/Threading/PrivateQueue.h"
 extern IXThreadingImpl *x_threading_impl;
 extern IXUserImpl *x_user_impl;
 extern IXUserDeviceImpl *x_user_device_impl;
 extern "C" HRESULT WINAPI QueryApiImpl( REFCLSID clsid, REFIID iid, void **out );
 UINT64 xuser_get_xuid( XUserHandle user );
+HRESULT xuser_duplicate_current( XUserHandle *user );
+HRESULT xuser_current_account_epoch( UINT64 *epoch );
 BOOL xuser_current_account_binding( UINT64 *xuid, char store[17], char xbox[17] );
 UINT64 xuser_identity_generation( void );
 BOOL xuser_is_current_user( XUserHandle user );

@@ -387,8 +387,20 @@ BOOLEAN WINAPI XNetworkingImpl::XNetworkingUnregisterConnectivityHintChanged( XT
 HRESULT WINAPI XNetworkingImpl::XNetworkingQueryConfigurationSetting(
     XNetworkingConfigurationSetting configurationSetting, UINT64 *value )
 {
-    ( void )0;
-    return E_NOTIMPL;
+    if ( !value ) return E_INVALIDARG;
+    *value = 0;
+    switch ( configurationSetting )
+    {
+    case XNetworkingConfigurationSetting::MaxTitleTcpQueuedReceiveBufferSize:
+    case XNetworkingConfigurationSetting::MaxSystemTcpQueuedReceiveBufferSize:
+    case XNetworkingConfigurationSetting::MaxToolsTcpQueuedReceiveBufferSize:
+        // Desktop has no additional XGR queue budget. This is not a socket
+        // receive size, nor a claim to know the OS's current TCP usage.
+        *value = ~UINT64{ 0 };
+        return S_OK;
+    default:
+        return E_INVALIDARG;
+    }
 }
 
 HRESULT WINAPI XNetworkingImpl::XNetworkingSetConfigurationSetting(

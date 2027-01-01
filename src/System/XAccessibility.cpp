@@ -35,8 +35,21 @@ HRESULT WINAPI XAccessibilityImpl::XClosedCaptionSetEnabled( BOOLEAN enabled )
 
 HRESULT WINAPI XAccessibilityImpl::XHighContrastGetMode( XHighContrastMode *mode )
 {
-    ( void )0;
-    return E_NOTIMPL;
+    if ( !mode ) return E_POINTER;
+    HIGHCONTRASTW settings{ sizeof( settings ) };
+    if ( !SystemParametersInfoW( SPI_GETHIGHCONTRAST, sizeof( settings ), &settings, 0 ) )
+    {
+        DWORD error = GetLastError();
+        return error ? HRESULT_FROM_WIN32( error ) : E_FAIL;
+    }
+    *mode = XHighContrastMode::Off;
+    if ( settings.dwFlags & HCF_HIGHCONTRASTON )
+    {
+        const auto background = GetSysColor( COLOR_WINDOW );
+        *mode = background == RGB( 0, 0, 0 ) ? XHighContrastMode::Dark :
+                background == RGB( 255, 255, 255 ) ? XHighContrastMode::Light : XHighContrastMode::Other;
+    }
+    return S_OK;
 }
 
 HRESULT WINAPI XAccessibilityImpl::XSpeechToTextSetPositionHint( XSpeechToTextPositionHint position )

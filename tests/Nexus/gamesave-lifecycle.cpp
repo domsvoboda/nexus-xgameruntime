@@ -123,6 +123,17 @@ static void identity_separation( void )
     CHECK( "lifecycle-same-key-reuses", save_session_open( duplicate, &created, &reentrant, &out ) == S_OK &&
                                           !created && !reentrant && out == root_provider && root_provider->logical_refs == 2 );
     close_provider( out );
+    root_provider->account_epoch = 10;
+    for ( UINT64 epoch : { 0u, 11u } )
+    {
+        auto replacement = managed_candidate( "identity-other-root", 7, "SCID" );
+        replacement->user = reinterpret_cast<XUserHandle>( static_cast<UINT_PTR>( 100 + epoch ) );
+        replacement->account_epoch = epoch;
+        CHECK( "lifecycle-same-xuid-different-epoch-isolated",
+               save_session_open( replacement, &created, &reentrant, &out ) == S_OK && created && out == replacement );
+        if ( created ) save_session_publish( out );
+        close_provider( out );
+    }
     close_provider( root_provider );
     close_provider( scid );
     close_provider( user );
@@ -572,6 +583,7 @@ static void configured_initializer_uses_cloud()
     user->xuid = 661;
     user->initDone = 1;
     user->initResult = S_OK;
+    user->accountEpoch = 11;
     XGameSaveProviderHandle first = NULL, second = NULL;
     CHECK( "lifecycle-configured-has-package", GetSavePackageFamilyName() != NULL );
     HRESULT hr = initialize_provider( user, "661-fixture", &first, &transport );
@@ -586,6 +598,21 @@ static void configured_initializer_uses_cloud()
     CHECK( "lifecycle-configured-reopen-reuses", hr == S_OK && second == first );
     CHECK( "lifecycle-configured-reopen-no-http", remote.calls == calls );
     if ( FAILED( hr ) || !second ) ExitProcess( 2 );
+    // A second successful user-add may return another object in the same
+    // account epoch. It must not contend with our own worker or redownload.
+    auto refresh = new XUser();
+    refresh->ref = 1;
+    refresh->xuid = user->xuid;
+    refresh->initDone = 1;
+    refresh->initResult = S_OK;
+    refresh->accountEpoch = user->accountEpoch;
+    XGameSaveProviderHandle reopened = nullptr;
+    const LONG attempts = transport.attempted;
+    hr = initialize_provider( refresh, "661-fixture", &reopened, &transport );
+    CHECK( "lifecycle-refreshed-player-joins-worker", hr == S_OK && reopened == first );
+    CHECK( "lifecycle-refreshed-player-no-request", attempts == transport.attempted && remote.calls == calls );
+    if ( reopened ) close_provider( reopened );
+    CHECK( "lifecycle-refreshed-player-release", refresh->Release() == 0 );
     CHECK( "lifecycle-configured-autosave", write_progress( second, "new-autosave" ) == S_OK );
     close_provider( second );
     CHECK( "lifecycle-configured-shutdown", nexus::DrainGameSaveSessions() == S_OK );

@@ -115,5 +115,5 @@ private:
     std::atomic<ULONG> ref{ 1 };
 };
 IXPackageImpl *GetPackageInterface() noexcept;
-HRESULT xpackage_query_identifier( const char *, SIZE_T, char * );
+HRESULT xpackage_query_identifier( const char *, SIZE_T, char *, HRESULT missing = E_INVALIDARG );
 HRESULT xpackage_query_content_store( const char *, SIZE_T, char * );

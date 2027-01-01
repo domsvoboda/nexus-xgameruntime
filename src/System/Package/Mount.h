@@ -8,6 +8,7 @@
 #include <string>
 #include <vector>
 #include <xstore.h>
+#include "../XStore.h"
 #include "../../Runtime/DlcDiagnostics.h"
 
 struct package_mount_file
@@ -95,29 +96,6 @@ static BOOL package_mount_directory( const WCHAR *root, const std::wstring &rela
     return TRUE;
 }
 
-static BOOL package_mount_excluded( const std::vector<std::wstring> &parts, const std::wstring &directory,
-                                    const WCHAR *name )
-{
-    std::vector<std::wstring> relative;
-    SIZE_T i = 0;
-    while ( i < directory.size() )
-    {
-        SIZE_T end = directory.find( L'\\', i );
-        if ( end == std::wstring::npos )
-            end = directory.size();
-        if ( end > i )
-            relative.emplace_back( directory, i, end - i );
-        i = end + 1;
-    }
-    relative.emplace_back( name );
-    if ( parts.size() != relative.size() )
-        return FALSE;
-    for ( i = 0; i < parts.size(); ++i )
-        if ( !content_pattern( parts[i], relative[i] ) )
-            return FALSE;
-    return TRUE;
-}
-
 static HRESULT package_mount_add( package_mount_plan &plan, const std::wstring &target, const std::wstring &path, UINT64 size )
 {
     auto previous = plan.destinations.find( target );
@@ -153,20 +131,16 @@ static HRESULT package_mount_collect( const WCHAR *root, xmlNodePtr node, UINT d
             const char *pattern;
             std::unique_ptr<xmlChar, xmlFreeFunc> destination( xmlGetProp( node, BAD_CAST "DestinationPath" ),
                                                                xmlFree );
-            std::unique_ptr<xmlChar, xmlFreeFunc> exclude( xmlGetProp( node, BAD_CAST "Exclude" ), xmlFree );
-            std::vector<std::wstring> exclude_parts;
+            std::wstring exclusion;
             std::wstring source_relative, destination_relative, include_directory, directory;
             if ( ++plan.groups > 256 )
                 return HRESULT_FROM_WIN32( ERROR_MORE_DATA );
-            /* A producer may emit the optional attribute with an empty value.
-             * The launcher treats absent or empty Exclude as no exclusions. */
-            if ( exclude && *exclude.get() &&
-                 !content_exclude_parts( ( const char * )exclude.get(), exclude_parts ) )
-                return E_INVALIDARG;
             if ( !content_text( node, "Include", include, sizeof( include ) ) ||
                  !content_relative( include, TRUE ) ||
                  !content_include_parts( include, prefix, sizeof( prefix ), &pattern ) )
                 return E_INVALIDARG;
+            HRESULT filter = content_exclusion_leaf( node, prefix, exclusion );
+            if ( FAILED( filter ) ) return filter;
             if ( destination )
             {
                 if ( !*destination.get() ||
@@ -240,11 +214,10 @@ static HRESULT package_mount_collect( const WCHAR *root, xmlNodePtr node, UINT d
                     if ( optional ) return E_ACCESSDENIED;
                     continue;
                 }
+                if ( !exclusion.empty() && content_pattern( exclusion, found.cFileName ) )
+                    continue;
                 if ( found.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT )
                     return E_ACCESSDENIED;
-                if ( !exclude_parts.empty() &&
-                     package_mount_excluded( exclude_parts, include_directory, found.cFileName ) )
-                    continue;
                 std::wstring target = destination_relative;
                 if ( !target.empty() )
                     target += L'\\';
@@ -642,7 +615,7 @@ static void package_mount_store_close( void *context )
     delete right;
 }
 
-static HRESULT package_mount_request_license( const char *identifier, package_mount_right *out )
+static HRESULT package_mount_request_license( const char *identifier, package_mount_right *out, UINT64 epoch )
 {
     *out = {};
     IXStoreImpl *store = NULL;
@@ -656,19 +629,26 @@ static HRESULT package_mount_request_license( const char *identifier, package_mo
         return hr;
     hr = QueryApiImpl( CLSID_XThreadingImpl, IID_IXThreadingImpl, ( void ** )&threads );
     if ( SUCCEEDED( hr ) )
-        hr =
-            threads->XTaskQueueCreate( XTaskQueueDispatchMode::ThreadPool, XTaskQueueDispatchMode::ThreadPool, &queue );
+        hr = nexus::PrivatePoolQueue( threads, &queue );
+    // Discovery may have outlived the initiating account. Context creation
+    // can start a prefetch, and the PC context itself does not pin an XUser.
+    UINT64 current;
+    if ( SUCCEEDED( hr ) && epoch && ( FAILED( xuser_current_account_epoch( &current ) ) || current != epoch ) )
+        hr = E_ACCESSDENIED;
     if ( SUCCEEDED( hr ) )
         hr = store->XStoreCreateContext( NULL, &context );
     if ( SUCCEEDED( hr ) )
     {
         async.queue = queue;
-        hr = store->XStoreAcquireLicenseForPackageAsync( context, identifier, &async );
+        hr = epoch ? xstore_acquire_package_license( context, identifier, &async, epoch )
+                   : store->XStoreAcquireLicenseForPackageAsync( context, identifier, &async );
         if ( SUCCEEDED( hr ) )
             hr = threads->XAsyncGetStatus( &async, TRUE );
         if ( SUCCEEDED( hr ) )
             hr = store->XStoreAcquireLicenseForPackageResult( &async, &license );
         if ( SUCCEEDED( hr ) && ( !license || !store->XStoreIsLicenseValid( license ) ) )
+            hr = E_ACCESSDENIED;
+        if ( epoch && ( FAILED( xuser_current_account_epoch( &current ) ) || current != epoch ) )
             hr = E_ACCESSDENIED;
     }
     if ( context )
@@ -693,7 +673,7 @@ static HRESULT package_mount_request_license( const char *identifier, package_mo
     return hr;
 }
 
-static HRESULT package_mount_legacy( const char *identifier, XPackageMountHandle *out )
+static HRESULT package_mount_legacy( const char *identifier, XPackageMountHandle *out, UINT64 epoch = 0 )
 {
     if ( !out )
         return E_INVALIDARG;
@@ -709,10 +689,10 @@ static HRESULT package_mount_legacy( const char *identifier, XPackageMountHandle
         return E_GAMEPACKAGE_NO_PACKAGE_IDENTIFIER;
     if ( !package.content )
         return E_ACCESSDENIED;
-    if ( strcmp( package.identifier, identifier ) )
+    if ( stricmp( package.identifier, identifier ) )
         return E_GAMEPACKAGE_NO_PACKAGE_IDENTIFIER;
     package_mount_right right;
-    hr = package_mount_request_license( identifier, &right );
+    hr = package_mount_request_license( identifier, &right, epoch );
     if ( FAILED( hr ) )
         return hr;
     return package_mount_create( package, right, out );
@@ -721,22 +701,7 @@ static HRESULT package_mount_legacy( const char *identifier, XPackageMountHandle
 /* This PC implementation follows the no-dialog mount path observed in
  * Gaming Services 35.117: age group isn't a mount precondition. Do not
  * manufacture parental consent or a Store license. Bind the request and its
- * result to the same signed-in title user; the mount verifies the license. */
-static HRESULT package_mount_ui_user( UINT64 *xuid )
-{
-    IXUserImpl *users = NULL;
-    XUserHandle user = NULL;
-    *xuid = 0;
-    HRESULT hr = QueryApiImpl( CLSID_XUserImpl, IID_IXUserImpl, ( void ** )&users );
-    if ( FAILED( hr ) ) return hr;
-    hr = users->XUserFindUserByLocalId( XUserLocalId{ 1 }, &user );
-    if ( SUCCEEDED( hr ) ) hr = users->XUserGetId( user, xuid );
-    if ( SUCCEEDED( hr ) && !*xuid ) hr = E_ACCESSDENIED;
-    if ( user ) users->XUserCloseHandle( user );
-    users->Release();
-    return hr;
-}
-
+ * result to the same Xbox and Store accounts; the mount verifies the license. */
 struct package_mount_async
 {
     LONG refs = 1, started = 0, canceled = 0;
@@ -745,9 +710,10 @@ struct package_mount_async
     XAsyncBlock *async = NULL;
     XPackageMountHandle mount = NULL;
     HMODULE worker_module = NULL;
-    UINT64 xuid = 0;
-    HRESULT ( *verify )( UINT64 * ) = package_mount_ui_user;
-    HRESULT ( *mount_package )( const char *, XPackageMountHandle * ) = package_mount_legacy;
+    UINT64 account_epoch = 0;
+    HRESULT admission = E_PENDING;
+    HRESULT ( *verify )( UINT64 * ) = xuser_current_account_epoch;
+    HRESULT ( *mount_package )( const char *, XPackageMountHandle *, UINT64 ) = package_mount_legacy;
 };
 static const char package_mount_ui_identity{};
 
@@ -768,7 +734,7 @@ static HRESULT package_mount_ui_recheck( package_mount_async *context )
 {
     UINT64 current = 0;
     HRESULT hr = context->verify( &current );
-    if ( SUCCEEDED( hr ) && current != context->xuid ) return E_ACCESSDENIED;
+    if ( SUCCEEDED( hr ) && ( !current || current != context->account_epoch ) ) return E_ACCESSDENIED;
     return hr;
 }
 
@@ -780,11 +746,14 @@ static DWORD WINAPI package_mount_async_worker( void *arg )
     HRESULT hr = package_mount_async_canceled( context ) ? E_ABORT : com;
     try
     {
-        if ( SUCCEEDED( hr ) ) hr = context->verify( &context->xuid );
-        if ( SUCCEEDED( hr ) && !context->xuid ) hr = E_ACCESSDENIED;
+        if ( SUCCEEDED( hr ) ) hr = context->admission;
+        if ( SUCCEEDED( hr ) ) hr = package_mount_ui_recheck( context );
         if ( SUCCEEDED( hr ) && !package_mount_async_canceled( context ) )
-            hr = context->mount_package( context->identifier, &context->mount );
-        if ( SUCCEEDED( hr ) && !package_mount_async_canceled( context ) ) hr = package_mount_ui_recheck( context );
+        {
+            hr = context->mount_package( context->identifier, &context->mount, context->account_epoch );
+            const HRESULT checked = package_mount_ui_recheck( context );
+            if ( FAILED( checked ) ) hr = checked;
+        }
     }
     catch ( const std::bad_alloc & ) { hr = E_OUTOFMEMORY; }
     if ( package_mount_async_canceled( context ) ) hr = E_ABORT;
@@ -807,6 +776,8 @@ static HRESULT WINAPI package_mount_async_provider( XAsyncOp op, const XAsyncPro
     switch ( op )
     {
     case XAsyncOp::Begin:
+        // Snapshot synchronously, but keep a missing user an async failure.
+        context->admission = context->verify( &context->account_epoch );
         return context->threading->XAsyncSchedule( data->async, 0 );
     case XAsyncOp::DoWork:
     {

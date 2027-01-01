@@ -75,6 +75,27 @@ static HRESULT catalog_date ( IJsonObject *object, const WCHAR *key, INT64 *out 
     return hr;
 }
 
+static BOOLEAN catalog_purchasable( const XStoreAvailability &value )
+{
+    if ( !value.availabilityId || !value.price.currencyCode || value.endDate <= time( nullptr ) ) return FALSE;
+    BOOLEAN found = FALSE;
+    AcquireSRWLockShared( &entitled_pages_lock );
+    for ( auto page = entitled_pages; page && !found; page = page->next )
+    {
+        if ( !entitled_page_valid( page ) ) continue;
+        for ( auto offer = page->snapshot->offers; offer; offer = offer->next )
+            if ( offer->product >= page->offset && offer->product - page->offset < page->size &&
+                 offer->id == value.availabilityId && offer->currency == value.price.currencyCode &&
+                 offer->end == value.endDate && offer->price == value.price.price && offer->base == value.price.basePrice )
+            {
+                found = TRUE;
+                break;
+            }
+    }
+    ReleaseSRWLockShared( &entitled_pages_lock );
+    return found;
+}
+
 /* Server availability ordering includes subscriptions and bundle-only licenses.
  * Only an active desktop Purchase offer supplies the displayed purchase price. */
 static HRESULT catalog_availability ( IJsonObject *object, const char *filters[], UINT32 filters_count, BOOL *include,
@@ -92,7 +113,9 @@ static HRESULT catalog_availability ( IJsonObject *object, const char *filters[]
     if ( start > time ( NULL ) || *end <= time ( NULL ) )
         return S_OK;
     catalog_json_ptr<IJsonArray> predicates;
-    if ( SUCCEEDED ( receipt_get_array ( conditions.p, L"EligibilityPredicateIds", &predicates.p ) ) )
+    /* A malformed restriction cannot be interpreted as no restriction. */
+    HRESULT restriction = receipt_get_array ( conditions.p, L"EligibilityPredicateIds", &predicates.p );
+    if ( SUCCEEDED ( restriction ) )
     {
         UINT32 count;
         if ( FAILED ( receipt_array_size ( predicates.p, &count ) ) )
@@ -101,8 +124,10 @@ static HRESULT catalog_availability ( IJsonObject *object, const char *filters[]
         if ( count )
             return S_OK;
     }
-    if ( SUCCEEDED ( receipt_get_object ( conditions.p, L"ClientConditions", &client.p ) ) &&
-         SUCCEEDED ( receipt_get_array ( client.p, L"AllowedPlatforms", &platforms.p ) ) )
+    else if ( restriction != WEB_E_JSON_VALUE_NOT_FOUND ) return E_UNEXPECTED;
+    restriction = receipt_get_object( conditions.p, L"ClientConditions", &client.p );
+    if ( SUCCEEDED( restriction ) ) restriction = receipt_get_array( client.p, L"AllowedPlatforms", &platforms.p );
+    if ( SUCCEEDED ( restriction ) )
     {
         UINT32 count;
         BOOL desktop = FALSE;
@@ -120,6 +145,7 @@ static HRESULT catalog_availability ( IJsonObject *object, const char *filters[]
         if ( count && !desktop )
             return S_OK;
     }
+    else if ( restriction != WEB_E_JSON_VALUE_NOT_FOUND ) return E_UNEXPECTED;
     *purchase = catalog_string_in_array ( actions.p, "Purchase" );
     *include = filters_count == 0;
     for ( UINT32 i = 0; i < filters_count; ++i )
@@ -217,7 +243,7 @@ static HRESULT catalog_images ( IJsonObject *localized, XStoreImage **out, UINT3
 }
 
 static HRESULT catalog_parse_product ( IJsonObject *source, UINT32 kinds, const char *filters[], UINT32 filters_count,
-                                       XStoreProduct *out, BOOL *include )
+                                       entitled_snapshot *snapshot, XStoreProduct *out, BOOL *include )
 {
     catalog_json_ptr<IJsonObject> properties, localized;
     catalog_json_ptr<IJsonArray> locals, skus;
@@ -323,6 +349,14 @@ static HRESULT catalog_parse_product ( IJsonObject *source, UINT32 kinds, const 
             if ( !entitled_id ( item->availabilityId ) ||
                  FAILED ( hr = catalog_price ( available.p, end, &item->price ) ) )
                 return E_UNEXPECTED;
+            if ( purchase )
+            {
+                auto offer = static_cast<catalog_purchase_offer *>( malloc( sizeof( catalog_purchase_offer ) ) );
+                if ( !offer ) return E_OUTOFMEMORY;
+                *offer = { snapshot->count - 1, item->availabilityId, item->price.currencyCode, end,
+                           item->price.price, item->price.basePrice, snapshot->offers };
+                snapshot->offers = offer;
+            }
             if ( purchase && !sku_price )
             {
                 target->price = item->price;
@@ -395,7 +429,7 @@ static HRESULT catalog_parse ( const BYTE *bytes, SIZE_T length, const char *ids
         free ( id );
         BOOL include = FALSE;
         XStoreProduct *target = &snapshot->products[snapshot->count++];
-        hr = catalog_parse_product ( product.p, kinds, filters, filters_count, target, &include );
+        hr = catalog_parse_product ( product.p, kinds, filters, filters_count, snapshot, target, &include );
         if ( FAILED ( hr ) )
             break;
         if ( !include )
@@ -577,11 +611,10 @@ static HRESULT catalog_begin ( XStoreContextHandle store, UINT32 kinds, const ch
     if ( !entitled_id ( GetStoreProductId () ) )
         return E_GAME_MISSING_GAME_CONFIG;
     char language[128] = "en-US", market[16] = "US", number[16];
-    WCHAR locale[85], country[16];
+    WCHAR locale[85];
     if ( GetUserDefaultLocaleName ( locale, ARRAY_SIZE ( locale ) ) )
         WideCharToMultiByte ( CP_UTF8, 0, locale, -1, language, sizeof ( language ), NULL, NULL );
-    if ( GetLocaleInfoEx ( LOCALE_NAME_USER_DEFAULT, LOCALE_SISO3166CTRYNAME, country, ARRAY_SIZE ( country ) ) )
-        WideCharToMultiByte ( CP_UTF8, 0, country, -1, market, sizeof ( market ), NULL, NULL );
+    if ( FAILED ( store_market ( market ) ) ) return E_INVALIDARG;
     xmlDocPtr doc = xmlNewDoc ( BAD_CAST "1.0" );
     if ( !doc )
         return E_OUTOFMEMORY;
@@ -685,10 +718,10 @@ static HRESULT store_resolve_package_id ( const char *identifier, char store[13]
         xodus_store_license_note ( "store-package-current-id-query", current_hr );
         if ( SUCCEEDED ( current_hr ) )
             xodus_store_license_note ( "store-package-current-id-match",
-                                       !strcmp ( current, identifier ) ? S_OK : S_FALSE );
+                                      !stricmp ( current, identifier ) ? S_OK : S_FALSE );
     }
     SetLastError ( saved_error );
-    if ( SUCCEEDED ( current_hr ) && !strcmp ( current, identifier ) )
+    if ( SUCCEEDED ( current_hr ) && !stricmp ( current, identifier ) )
     {
         const char *base = GetStoreProductId ();
         if ( !entitled_id ( base ) )
@@ -703,6 +736,29 @@ static HRESULT store_resolve_package_id ( const char *identifier, char store[13]
     return hr;
 }
 
+/* A related game is a catalog target, not a content or current-game license.
+ * Keep this lookup out of store_resolve_package_id's acquisition path. */
+template<class Package>
+static HRESULT catalog_related_game( Package *package, const char *identifier, char id[13] )
+{
+    struct lookup { const char *identifier; char *store; bool ambiguous; } query{ identifier, id, false };
+    id[0] = 0;
+    auto visit = []( void *arg, const XPackageDetails *details ) WINAPI -> BOOLEAN {
+        auto &q = *static_cast<lookup *>( arg );
+        if ( !details || !details->packageIdentifier || stricmp( q.identifier, details->packageIdentifier ) ) return TRUE;
+        if ( q.store[0] || details->installing || details->kind != XPackageKind::Game || !entitled_id( details->storeId ) )
+        {
+            q.ambiguous = true;
+            return FALSE;
+        }
+        memcpy( q.store, details->storeId, 13 );
+        return TRUE;
+    };
+    HRESULT hr = package->XPackageEnumeratePackages( XPackageKind::Game, XPackageEnumerationScope::ThisAndRelated, &query, visit );
+    if ( FAILED( hr ) ) return hr;
+    return query.ambiguous || !id[0] ? E_GAMEPACKAGE_NO_PACKAGE_IDENTIFIER : S_OK;
+}
+
 static HRESULT catalog_package_begin ( XStoreContextHandle store, UINT32 kinds, const char *identifier,
                                        XAsyncBlock *async )
 {
@@ -714,6 +770,15 @@ static HRESULT catalog_package_begin ( XStoreContextHandle store, UINT32 kinds, 
         return hr;
     char id[13];
     hr = store_resolve_package_id ( identifier, id );
+    if ( hr == E_GAMEPACKAGE_NO_PACKAGE_IDENTIFIER && strnlen( identifier, 33 ) == 32 &&
+         strspn( identifier, "0123456789abcdefABCDEF" ) == 32 )
+    {
+        IXPackageImpl *package = nullptr;
+        hr = QueryApiImpl( CLSID_XPackageImpl, IID_IXPackageImpl, (void **)&package );
+        if ( FAILED( hr ) ) return hr;
+        hr = catalog_related_game( package, identifier, id );
+        package->Release();
+    }
     if ( FAILED ( hr ) )
         return hr;
     const char *ids[] = { id };

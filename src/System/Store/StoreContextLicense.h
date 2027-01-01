@@ -34,8 +34,7 @@ static HRESULT query_game_license( XStoreGameLicense *out, const std::atomic<boo
         return hr;
     }
     if ( SUCCEEDED( hr = QueryApiImpl( CLSID_XThreadingImpl, IID_IXThreadingImpl, (void **)&threading ) ) &&
-         SUCCEEDED( hr = threading->XTaskQueueCreate( XTaskQueueDispatchMode::ThreadPool,
-                                                      XTaskQueueDispatchMode::ThreadPool, &queue ) ) )
+         SUCCEEDED( hr = nexus::PrivatePoolQueue( threading, &queue ) ) )
     {
         block.queue = queue;
         hr = entitled_begin( store, static_cast<UINT32>( XStoreProductKind::Game ), ENTITLED_MAX_PRODUCTS, &block, TRUE, TRUE, drained );
@@ -90,8 +89,7 @@ static HRESULT query_addon_licenses(AddonLicenseSnapshot *out)
     HRESULT hr = entitled_store_create(nullptr, &store);
     if (FAILED(hr)) return hr;
     if (SUCCEEDED(hr = QueryApiImpl(CLSID_XThreadingImpl, IID_IXThreadingImpl, (void **)&threading)) &&
-        SUCCEEDED(hr = threading->XTaskQueueCreate(XTaskQueueDispatchMode::ThreadPool,
-                                                   XTaskQueueDispatchMode::ThreadPool, &queue)))
+        SUCCEEDED(hr = nexus::PrivatePoolQueue(threading, &queue)))
     {
         block.queue = queue;
         hr = entitled_begin(store, static_cast<UINT32>(XStoreProductKind::Durable), ENTITLED_MAX_PRODUCTS, &block);

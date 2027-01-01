@@ -3,6 +3,7 @@
 // are never dereferenced or reused. Closing removes exactly one owned reference;
 // operations already in flight retain their own references outside the lock.
 #include "QueueHandles.h"
+#include "../XSystem.h"
 #include <limits>
 #include <unordered_map>
 
@@ -15,6 +16,7 @@ struct Entry
     TaskQueueImpl *queue;
     bool internal;
     SIZE_T owned_references;
+    bool published{};
 };
 struct Registry
 {
@@ -61,20 +63,29 @@ referenced_ptr<ITaskQueue> acquire_queue( XTaskQueueHandle handle ) noexcept
     return referenced_ptr<ITaskQueue>::adopt( found->second.queue );
 }
 
+bool IsPublicQueue( XSystemHandle handle ) noexcept
+{
+    auto &state = registry();
+    std::lock_guard guard( state.lock );
+    const auto found = state.entries.find( static_cast<XTaskQueueHandle>( handle ) );
+    return found != state.entries.end() && found->second.published;
+}
+
 HRESULT create_queue_handle( ITaskQueue *queue, XTaskQueueHandle *out ) noexcept
 {
     if ( !out ) return E_POINTER;
     *out = nullptr;
     auto &state = registry();
-    std::lock_guard<std::mutex> guard( state.lock );
+    std::unique_lock guard( state.lock );
     // Odd opaque tokens cannot collide with the aligned internal object header.
     // Stop rather than wrap and make a closed handle refer to a new queue.
     if ( state.next >= std::numeric_limits<uintptr_t>::max() - 2 ) return E_OUTOFMEMORY;
     const auto handle = reinterpret_cast<XTaskQueueHandle>( state.next );
+    const bool publish = !PrivateQueueAllocation::depth;
     state.next += 2;
     try
     {
-        if ( !state.entries.emplace( handle, Entry{ static_cast<TaskQueueImpl *>( queue ), false, 1 } ).second )
+        if ( !state.entries.emplace( handle, Entry{ static_cast<TaskQueueImpl *>( queue ), false, 1, publish } ).second )
             return E_UNEXPECTED;
     }
     catch ( const std::bad_alloc & )
@@ -83,6 +94,8 @@ HRESULT create_queue_handle( ITaskQueue *queue, XTaskQueueHandle *out ) noexcept
     }
     queue->AddRef();
     *out = handle;
+    guard.unlock();
+    if ( publish ) ObserveHandle( handle, XSystemHandleType::TaskQueue, XSystemHandleCallbackReason::Created );
     return S_OK;
 }
 
@@ -104,6 +117,7 @@ HRESULT reference_queue_handle( ITaskQueue *queue, XTaskQueueHandle *out ) noexc
 void close_queue_handle( XTaskQueueHandle handle ) noexcept
 {
     TaskQueueImpl *queue = nullptr;
+    bool notify = false;
     auto &state = registry();
     {
         std::lock_guard<std::mutex> guard( state.lock );
@@ -113,9 +127,13 @@ void close_queue_handle( XTaskQueueHandle handle ) noexcept
         if ( found->second.internal )
             --found->second.owned_references;
         else
+        {
+            notify = found->second.published;
             state.entries.erase( found );
+        }
     }
     // Destruction and queue callbacks may re-enter the registry.
+    if ( notify ) ObserveHandle( handle, XSystemHandleType::TaskQueue, XSystemHandleCallbackReason::Destroyed );
     queue->Release();
 }
 }

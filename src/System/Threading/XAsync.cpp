@@ -473,6 +473,21 @@ HRESULT nexus::GetAsyncStatusForIdentity(XAsyncBlock* async,const void* identity
     return internal.MatchesIdentity(identity) ? internal.GetStatus() : E_INVALIDARG;
 }
 
+HRESULT nexus::GetAsyncResultSizeForIdentity(XAsyncBlock* async,const void* identity,SIZE_T* size) noexcept
+{
+    if (!async || !identity || !size) return E_INVALIDARG;
+    AsyncBlockInternalGuard internal{async};
+    if (!internal.MatchesIdentity(identity)) return E_INVALIDARG;
+    if (internal.GetResultsRetrieved()) return E_ILLEGAL_METHOD_CALL;
+    HRESULT hr = internal.GetStatus();
+    if (SUCCEEDED(hr))
+    {
+        auto state = internal.GetState();
+        *size = state == nullptr ? 0 : state->resultBufferSize;
+    }
+    return hr;
+}
+
 static void CALLBACK CompletionCallback(void* context, BOOLEAN canceled);
 static void CALLBACK WorkerCallback(void* context, BOOLEAN canceled);
 static void SignalWait(AsyncStateRef const& state);
@@ -778,12 +793,16 @@ void WINAPI XAsyncCancel(
     XAsyncBlock* asyncBlock
 ) {
     AsyncStateRef state;
+    HRESULT status = E_PENDING;
     {
         AsyncBlockInternalGuard internal{ asyncBlock };
         state = internal.GetState();
+        status = internal.GetStatus();
     }
 
-    if (state != nullptr)
+    /* Canceling an operation that already has a terminal result is a no-op.
+     * The provider may still hold a completed payload for result retrieval. */
+    if (state != nullptr && status == E_PENDING)
     {
         if (TrySetProviderCleanup(state, ProviderCleanupLocation::InCancel))
         {
@@ -1057,36 +1076,30 @@ HRESULT WINAPI XAsyncGetResult(
         {
             result = E_NOTIMPL;
         }
-        else if (buffer == nullptr)
-        {
-            result = E_INVALIDARG;
-        }
-        else if (bufferSize < state->resultBufferSize)
-        {
-            result = E_NOT_SUFFICIENT_BUFFER;
-        }
         else if (state->resultRetrievalStarted.exchange(true))
         {
             result = E_ILLEGAL_METHOD_CALL;
         }
         else
         {
+            // Claim even a short read, but never let a foreign identity discard
+            // another operation's payload. Leave both outputs alone on failure.
             resultAccessed = true;
-            if (bufferUsed != nullptr)
+            if (!buffer) result = E_INVALIDARG;
+            else if (bufferSize < state->resultBufferSize) result = E_NOT_SUFFICIENT_BUFFER;
+            else
             {
-                *bufferUsed = state->resultBufferSize;
+                if (bufferUsed) *bufferUsed = state->resultBufferSize;
+                state->providerData.bufferSize = bufferSize;
+                state->providerData.buffer = buffer;
+                result = state->provider(XAsyncOp::GetResult, &state->providerData);
             }
-
-            state->providerData.bufferSize = bufferSize;
-            state->providerData.buffer = buffer;
-            result = state->provider(XAsyncOp::GetResult, &state->providerData);
         }
     }
 
     if (resultAccessed && result == E_PENDING) state->resultRetrievalStarted = false;
 
-    // Argument failures must retain the result for a corrected retry. Only the
-    // single provider invocation consumes state and runs its cleanup.
+    // Completion may still own a reference. Never call Cleanup directly here.
     if (resultAccessed && result != E_PENDING && state != nullptr)
     {
         {

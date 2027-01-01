@@ -3,6 +3,7 @@
  * of device-to-Xbox-user associations, so registration never fabricates a change
  * or binds a controller to an account. Lookup and selection remain unsupported.
  * No callbacks are queued or running; both unregister modes complete at once. */
+#include "../Threading/PrivateQueue.h"
 struct device_association_registration
 {
     struct device_association_registration *next;
@@ -44,12 +45,7 @@ static HRESULT device_association_register( XTaskQueueHandle queue, void *contex
         return E_OUTOFMEMORY;
     }
     registration->threading = threading;
-    if ( queue )
-        hr = ( threading )->XTaskQueueDuplicateHandle( queue, &registration->queue );
-    else
-        hr = ( threading )->XTaskQueueGetCurrentProcessTaskQueue( &registration->queue )
-                 ? S_OK
-                 : HRESULT_FROM_WIN32( ERROR_NO_TASK_QUEUE );
+    hr = nexus::CopyPrivateQueue( threading, queue, &registration->queue, HRESULT_FROM_WIN32( ERROR_NO_TASK_QUEUE ) );
     if ( FAILED( hr ) )
     {
         ( threading )->Release();

@@ -3,6 +3,10 @@
  * Included after xstore_entitled.h. No test trust overrides or title IDs. */
 #include "LicenseDiagnostics.h"
 
+#ifndef LM_E_CONTENT_NOT_OWNED
+#define LM_E_CONTENT_NOT_OWNED _HRESULT_TYPEDEF_( 0x803F8001L )
+#endif
+
 struct package_license
 {
     LONG refs, closed, lost;
@@ -250,10 +254,7 @@ static HRESULT package_license_register( XStoreLicenseHandle handle, XTaskQueueH
         free( registration );
         return license ? E_ACCESSDENIED : E_INVALIDARG;
     }
-    if ( queue )
-        hr = ( license->threading )->XTaskQueueDuplicateHandle( queue, &registration->queue );
-    else
-        hr = ( license->threading )->XTaskQueueGetCurrentProcessTaskQueue( &registration->queue ) ? S_OK : E_FAIL;
+    hr = nexus::CopyPrivateQueue( license->threading, queue, &registration->queue );
     if ( SUCCEEDED( hr ) )
     {
         registration->refs = 1;
@@ -299,6 +300,7 @@ struct package_license_async
 {
     LONG refs, canceled, started;
     BOOL durable, base_game;
+    receipt_account_guard account;
     XStoreContextHandle store_context;
     UINT64 store_serial;
     char store[13], request[1024];
@@ -339,7 +341,9 @@ static HRESULT store_license_from_snapshot( struct entitled_snapshot *snapshot, 
             return package_license_create( threading, until, out );
         }
     }
-    return E_ACCESSDENIED;
+    /* A fresh verified receipt with no active entitled SKU for this product is
+     * the documented not-owned result, not a generic access failure. */
+    return LM_E_CONTENT_NOT_OWNED;
 }
 
 static HRESULT base_package_license_from_snapshot( struct entitled_snapshot *snapshot, const char *store,
@@ -368,7 +372,7 @@ static HRESULT base_package_license_from_snapshot( struct entitled_snapshot *sna
             if ( until > best ) best = until;
         }
     }
-    if ( !best ) return E_ACCESSDENIED;
+    if ( !best ) return LM_E_CONTENT_NOT_OWNED;
     return package_license_create( threading, best, out );
 }
 
@@ -402,7 +406,8 @@ static DWORD WINAPI package_license_acquire_worker( void *arg )
     struct entitled_snapshot *snapshot = NULL;
     HRESULT hr = E_ABORT;
     if ( !InterlockedCompareExchange( &context->canceled, 0, 0 ) )
-        hr = entitled_fetch_for_product( context->request, &context->canceled, &snapshot, context->store );
+        hr = entitled_fetch_for_product( context->request, &context->canceled, &snapshot, context->store, context->account );
+    if ( !context->account.current() ) hr = E_ACCESSDENIED;
     if ( SUCCEEDED( hr ) && !package_license_context_valid( context ) ) hr = E_INVALIDARG;
     if ( SUCCEEDED( hr ) )
         hr = context->durable
@@ -412,6 +417,7 @@ static DWORD WINAPI package_license_acquire_worker( void *arg )
                                                              &context->license )
                        : package_license_from_snapshot( snapshot, context->store, context->threading, &context->license );
     if ( snapshot ) entitled_snapshot_release( snapshot );
+    if ( !context->account.current() ) hr = E_ACCESSDENIED;
     if ( InterlockedCompareExchange( &context->canceled, 0, 0 ) ) hr = E_ABORT;
     xodus_store_license_note( context->durable ? "store-durable-license-result" : "store-package-license-result", hr );
     package_license_trace( context, hr == E_ABORT ? license_source::none : license_source::live, hr );
@@ -432,6 +438,7 @@ static HRESULT WINAPI package_license_provider( XAsyncOp op, const XAsyncProvide
     case XAsyncOp::DoWork:
         if ( InterlockedCompareExchange( &context->started, 1, 0 ) ) return E_PENDING;
         if ( InterlockedCompareExchange( &context->canceled, 0, 0 ) ) return E_ABORT;
+        if ( !context->account.current() ) return E_ACCESSDENIED;
         {
             struct entitled_snapshot *prefetched = xstore_prefetch_acquire();
             if ( prefetched )
@@ -456,6 +463,7 @@ static HRESULT WINAPI package_license_provider( XAsyncOp op, const XAsyncProvide
                                : package_license_from_snapshot( prefetched, context->store, context->threading,
                                                                 &context->license );
                 entitled_snapshot_release( prefetched );
+                if ( !context->account.current() ) return E_ACCESSDENIED;
                 if ( InterlockedCompareExchange( &context->canceled, 0, 0 ) )
                 {
                     if ( context->license )
@@ -493,6 +501,7 @@ static HRESULT WINAPI package_license_provider( XAsyncOp op, const XAsyncProvide
         return E_PENDING;
     case XAsyncOp::GetResult:
         if ( !data->buffer || data->bufferSize < sizeof( void * ) || !context->license ) return E_INVALIDARG;
+        if ( !context->account.current() ) return E_ACCESSDENIED;
         if ( !package_license_context_valid( context ) ) return E_INVALIDARG;
         if ( !package_license_valid_object( context->license ) ) return E_ACCESSDENIED;
         AcquireSRWLockExclusive( &package_license_lock );
@@ -514,17 +523,21 @@ static HRESULT WINAPI package_license_provider( XAsyncOp op, const XAsyncProvide
     return S_OK;
 }
 
-static HRESULT package_license_begin( XStoreContextHandle store, const char *identifier, XAsyncBlock *async )
+static HRESULT package_license_begin( XStoreContextHandle store, const char *identifier, XAsyncBlock *async,
+                                      UINT64 expected_epoch = 0 )
 {
     struct package_license_async *context;
+    char market[16];
     UINT64 xuid, serial;
     HRESULT hr;
     if ( !async || !identifier ) return E_INVALIDARG;
+    if ( FAILED( store_market( market ) ) ) return E_INVALIDARG;
     if ( FAILED( hr = entitled_store_identity( store, &xuid, &serial ) ) ) return hr;
     if ( !entitled_id( GetStoreProductId() ) ) return E_GAME_MISSING_GAME_CONFIG;
     if ( !( context = static_cast<std::remove_reference_t<decltype( context )>>( calloc( 1, sizeof( *context ) ) ) ) )
         return E_OUTOFMEMORY;
     context->refs = 1;
+    context->account = { expected_epoch, xuser_current_account_epoch };
     context->store_context = store;
     context->store_serial = serial;
     if ( FAILED( hr = store_resolve_package_id( identifier, context->store, &context->base_game, TRUE ) ) )
@@ -535,13 +548,13 @@ static HRESULT package_license_begin( XStoreContextHandle store, const char *ide
     if ( context->base_game )
         snprintf( context->request, sizeof( context->request ),
                   "<Request><ParentProductId>%s</ParentProductId>"
-                  "<ProductKinds>4</ProductKinds><Market>US</Market><Language>en-US</Language></Request>",
-                  GetStoreProductId() );
+                  "<ProductKinds>4</ProductKinds><Market>%s</Market><Language>en-US</Language></Request>",
+                  GetStoreProductId(), market );
     else
         snprintf( context->request, sizeof( context->request ),
                   "<Request><ParentProductId>%s</ParentProductId><ProductId>%s</ProductId>"
-                  "<ProductKinds>2</ProductKinds><Market>US</Market><Language>en-US</Language></Request>",
-                  GetStoreProductId(), context->store );
+                  "<ProductKinds>2</ProductKinds><Market>%s</Market><Language>en-US</Language></Request>",
+                  GetStoreProductId(), context->store, market );
     if ( FAILED( hr = QueryApiImpl( CLSID_XThreadingImpl, IID_IXThreadingImpl, ( void ** )&context->threading ) ) )
     {
         free( context );
@@ -569,9 +582,11 @@ static HRESULT package_license_result( XAsyncBlock *async, XStoreLicenseHandle *
 static HRESULT durable_license_begin( XStoreContextHandle store, const char *identifier, XAsyncBlock *async )
 {
     struct package_license_async *context;
+    char market[16];
     UINT64 xuid, serial;
     HRESULT hr;
     if ( !async || !entitled_id( identifier ) ) return E_INVALIDARG;
+    if ( FAILED( store_market( market ) ) ) return E_INVALIDARG;
     if ( FAILED( hr = entitled_store_identity( store, &xuid, &serial ) ) ) return hr;
     if ( !entitled_id( GetStoreProductId() ) ) return E_GAME_MISSING_GAME_CONFIG;
     if ( !( context = static_cast<std::remove_reference_t<decltype( context )>>( calloc( 1, sizeof( *context ) ) ) ) )
@@ -583,8 +598,8 @@ static HRESULT durable_license_begin( XStoreContextHandle store, const char *ide
     memcpy( context->store, identifier, sizeof( context->store ) );
     snprintf( context->request, sizeof( context->request ),
               "<Request><ParentProductId>%s</ParentProductId><ProductId>%s</ProductId>"
-              "<ProductKinds>2</ProductKinds><Market>US</Market><Language>en-US</Language></Request>",
-              GetStoreProductId(), identifier );
+              "<ProductKinds>2</ProductKinds><Market>%s</Market><Language>en-US</Language></Request>",
+              GetStoreProductId(), identifier, market );
     if ( FAILED( hr = QueryApiImpl( CLSID_XThreadingImpl, IID_IXThreadingImpl, ( void ** )&context->threading ) ) )
     {
         free( context );

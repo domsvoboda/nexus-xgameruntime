@@ -14,23 +14,52 @@
 #include "StaticComObject.h"
 #include "XSystem.h"
 #include <cstring>
+#include <condition_variable>
+#include <mutex>
 
 namespace nexus
 {
 namespace
 {
+// Registration is process-wide. The diagnostics callback may query the handle
+// or disable tracking, so never call it under a registration or provider lock.
+struct Observer
+{
+    std::mutex lock;
+    std::condition_variable drained;
+    XSystemHandleCallback *callback{};
+    void *context{};
+    unsigned active{};
+    UINT64 generation{};
+};
+Observer observer;
+thread_local unsigned observationDepth;
+
+HRESULT Track( XSystemHandleCallback *callback, void *context )
+{
+    std::unique_lock guard( observer.lock );
+    if ( titleCallbackDepth && observer.active > observationDepth ) return E_PENDING;
+    const auto generation = ++observer.generation;
+    observer.callback = nullptr;
+    observer.drained.wait( guard, [] { return observer.active <= observationDepth; } );
+    if ( generation != observer.generation ) return E_ABORT;
+    observer.context = context;
+    observer.callback = callback;
+    return S_OK;
+}
+
 class XSystemImpl final
     : public StaticComObject<IXSystemImpl5, IXSystemImpl, IXSystemImpl2, IXSystemImpl3, IXSystemImpl4>
 {
   public:
     HRESULT WINAPI XSystemGetConsoleId( INT32 size, char *value, SIZE_T *used ) override
     {
-        if ( !value || !used ) return E_POINTER;
+        if ( !value ) return E_POINTER;
         constexpr char id[] = "00000000.00000000.00000000.00000000.00";
         if ( size < 0 || static_cast<SIZE_T>( size ) < sizeof( id ) )
             return HRESULT_FROM_WIN32( ERROR_INSUFFICIENT_BUFFER );
         std::memcpy( value, id, sizeof( id ) );
-        *used = sizeof( id );
+        if ( used ) *used = sizeof( id );
         return S_OK;
     }
     HRESULT WINAPI XSystemGetXboxLiveSandboxId( INT32 size, char *value, SIZE_T *used ) override
@@ -56,15 +85,15 @@ class XSystemImpl final
         if ( used ) *used = sizeof( unavailable );
         return S_OK;
     }
-    HRESULT WINAPI XSystemHandleTrack( XSystemHandleCallback *, void * ) override
+    HRESULT WINAPI XSystemHandleTrack( XSystemHandleCallback *callback, void *context ) override
     {
-        return E_NOTIMPL;
+        return Track( callback, context );
     }
-    BOOLEAN WINAPI XSystemIsHandleValid( XSystemHandle ) override
+    BOOLEAN WINAPI XSystemIsHandleValid( XSystemHandle handle ) override
     {
-        // No handle registry has been ported yet. Never report unknown handles
-        // as valid simply to make a caller proceed.
-        return FALSE;
+        // Consult only actual owner registries. No probing a caller's pointer,
+        // no blanket acceptance of null or an unsupported handle family.
+        return handle && ( IsPublicQueue( handle ) || IsStoreContext( handle ) );
     }
     void WINAPI XSystemAllowFullDownloadBandwidth( BOOLEAN ) override {}
 };
@@ -96,6 +125,30 @@ class XSystemAnalyticsImpl final : public StaticComObject<IXSystemAnalyticsImpl>
         return result;
     }
 };
+}
+void ObserveHandle( XSystemHandle handle, XSystemHandleType type, XSystemHandleCallbackReason reason ) noexcept
+{
+    std::unique_lock guard( observer.lock );
+    const auto callback = observer.callback;
+    if ( !callback ) return;
+    void *context = observer.context;
+    ++observer.active;
+    ++observationDepth;
+    ++titleCallbackDepth;
+    guard.unlock();
+    callback( handle, type, reason, context );
+    guard.lock();
+    --titleCallbackDepth;
+    --observationDepth;
+    if ( !--observer.active ) observer.drained.notify_all();
+}
+void StopHandleTracking() noexcept
+{
+    std::unique_lock guard( observer.lock );
+    ++observer.generation;
+    observer.callback = nullptr;
+    observer.context = nullptr;
+    if ( !titleCallbackDepth ) observer.drained.wait( guard, [] { return !observer.active; } );
 }
 IUnknown *GetSystemInterface() noexcept
 {

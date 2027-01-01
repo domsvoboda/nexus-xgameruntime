@@ -154,7 +154,7 @@ static HRESULT xstore_prefetch_build_request( char **out, char covered[ENTITLED_
 {
     const char *parent = GetStoreProductId();
     char language[128] = "en-US", market[16] = "US", kind[16];
-    WCHAR locale[85], country[16];
+    WCHAR locale[85];
     xmlDocPtr doc = NULL;
     xmlNodePtr root;
     xmlChar *bytes = NULL;
@@ -167,8 +167,7 @@ static HRESULT xstore_prefetch_build_request( char **out, char covered[ENTITLED_
     if ( !entitled_id( parent ) ) return E_GAME_MISSING_GAME_CONFIG;
     if ( GetUserDefaultLocaleName( locale, ARRAY_SIZE( locale ) ) )
         WideCharToMultiByte( CP_UTF8, 0, locale, -1, language, sizeof( language ), NULL, NULL );
-    if ( GetLocaleInfoEx( LOCALE_NAME_USER_DEFAULT, LOCALE_SISO3166CTRYNAME, country, ARRAY_SIZE( country ) ) )
-        WideCharToMultiByte( CP_UTF8, 0, country, -1, market, sizeof( market ), NULL, NULL );
+    if ( FAILED( store_market( market ) ) ) return E_INVALIDARG;
     if ( strlen( parent ) != 12 ) return E_UNEXPECTED;
     memcpy( covered[( *covered_count )++], parent, 13 );
     for ( i = 0; i < entitled_related_count; i++ )

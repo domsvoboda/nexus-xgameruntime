@@ -15,6 +15,14 @@
     "package-chunks-probe.c": {
       "sha256": "5d4cb2ac6fa2517489e1a0235c24c078f1513c3e2da1959cfe4d3a8e8c2fa4b2",
       "reason": "Package layouts use the reviewed 8 MiB limit: retain acceptance above the former 1 MiB bound, test exact-limit acceptance and one-byte-over rejection, and preserve all other raw ABI and malformed-input checks."
+    },
+    "package-monitors-probe.c": {
+      "sha256": "a61b6d5a55beab4b148a2f98f3f466f50407b998f3744a20aed38d48939bc645",
+      "reason": "https://docs.xbox.com/reference/system/xpackage/functions/xpackageupdateinstallationmonitor returns true for changes only. Check automatic loss and recovery at nonzero cadence per https://docs.xbox.com/reference/system/xpackage/functions/xpackagecreateinstallationmonitor and keep running callback tokens pending during close."
+    },
+    "package-progress-bytes-probe.c": {
+      "sha256": "d3b1a6398c70440634efd58b98e68c29cbd08612ad8834526abbba3dfb8d0fca",
+      "reason": "https://docs.xbox.com/reference/system/xpackage/functions/xpackageupdateinstallationmonitor distinguishes unchanged bytes (false) from invalidation clearing the last ready snapshot (true); repeat invalidation must return false."
     }
   }
 }

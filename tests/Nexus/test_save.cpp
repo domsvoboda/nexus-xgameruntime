@@ -8,6 +8,9 @@
 
 namespace
 {
+BOOLEAN CALLBACK IgnoreContainerInfo( const XGameSaveContainerInfo *, void * ) { return FALSE; }
+BOOLEAN CALLBACK IgnoreBlobInfo( const XGameSaveBlobInfo *, void * ) { return FALSE; }
+
 class OfflineTransport final : public UserTransport
 {
 public:
@@ -97,6 +100,42 @@ protected:
         if ( user ) user->Release();
     }
 };
+}
+TEST_F( SaveFixture, MissingUserAndProviderFailThroughTheirOwnCompletionOnly )
+{
+    const HRESULT noUser = HRESULT_FROM_WIN32( ERROR_NO_SUCH_LOGON_SESSION );
+    XGameSaveProviderHandle out = provider;
+    EXPECT_EQ( save->XGameSaveInitializeProvider( nullptr, scid, TRUE, &out ), noUser );
+    EXPECT_EQ( out, nullptr );
+    out = provider;
+    EXPECT_EQ( save->XGameSaveInitializeProvider( nullptr, nullptr, TRUE, &out ), noUser );
+    EXPECT_EQ( out, nullptr );
+    XAsyncBlock block{};
+    unsigned callbacks = 0;
+    block.queue = queue;
+    block.context = &callbacks;
+    block.callback = []( XAsyncBlock *a ) WINAPI { ++*static_cast<unsigned *>( a->context ); };
+    INT64 quota = 1;
+    EXPECT_TRUE( FAILED( save->XGameSaveInitializeProviderResult( &block, &out ) ) );
+    EXPECT_TRUE( FAILED( save->XGameSaveGetRemainingQuotaResult( &block, &quota ) ) );
+    EXPECT_TRUE( FAILED( save->XGameSaveDeleteContainerResult( &block ) ) );
+    EXPECT_TRUE( FAILED( save->XGameSaveSubmitUpdateResult( &block ) ) );
+    ASSERT_EQ( save->XGameSaveInitializeProviderAsync( nullptr, scid, TRUE, &block ), S_OK );
+    EXPECT_EQ( threading->XAsyncGetStatus( &block, FALSE ), E_PENDING );
+    ASSERT_TRUE( threading->XTaskQueueDispatch( queue, XTaskQueuePort::Work, 5000 ) );
+    ASSERT_TRUE( threading->XTaskQueueDispatch( queue, XTaskQueuePort::Completion, 5000 ) );
+    EXPECT_EQ( callbacks, 1u );
+    EXPECT_EQ( save->XGameSaveSubmitUpdateResult( &block ), E_INVALIDARG );
+    EXPECT_EQ( save->XGameSaveInitializeProviderResult( &block, &out ), noUser );
+    EXPECT_EQ( out, nullptr );
+    ASSERT_EQ( save->XGameSaveGetRemainingQuotaAsync( nullptr, &block ), S_OK );
+    ASSERT_TRUE( threading->XTaskQueueDispatch( queue, XTaskQueuePort::Work, 5000 ) );
+    ASSERT_TRUE( threading->XTaskQueueDispatch( queue, XTaskQueuePort::Completion, 5000 ) );
+    EXPECT_EQ( callbacks, 2u );
+    EXPECT_EQ( save->XGameSaveGetRemainingQuotaResult( &block, &quota ), E_GAMERUNTIME_INVALID_HANDLE );
+    EXPECT_EQ( quota, 1 );
+    ASSERT_EQ( save->XGameSaveGetRemainingQuota( provider, &quota ), S_OK );
+    EXPECT_GT( quota, 1 );
 }
 TEST_F( SaveFixture, LocalBlobPersistsAfterProviderCloseAndReopen )
 {
@@ -341,4 +380,36 @@ TEST_F( SaveFixture, BlobWriteWhileAsyncSubmitInFlightReturnsPending )
     EXPECT_STREQ( blob->info.name, "first.dat" );
     ASSERT_EQ( blob->info.size, sizeof( initial ) );
     EXPECT_EQ( memcmp( blob->data, initial, sizeof( initial ) ), 0 );
+}
+
+TEST_F( SaveFixture, NullHandlesReportInvalidHandleAndProviderChoiceIsExclusive )
+{
+    EXPECT_EQ( save->XGameSaveGetContainerInfo( nullptr, "Save", nullptr, IgnoreContainerInfo ),
+               E_GAMERUNTIME_INVALID_HANDLE );
+    EXPECT_EQ( save->XGameSaveEnumerateContainerInfo( nullptr, nullptr, IgnoreContainerInfo ),
+               E_GAMERUNTIME_INVALID_HANDLE );
+    EXPECT_EQ( save->XGameSaveEnumerateContainerInfoByName( nullptr, "Sa", nullptr, IgnoreContainerInfo ),
+               E_GAMERUNTIME_INVALID_HANDLE );
+    EXPECT_EQ( save->XGameSaveEnumerateBlobInfo( nullptr, nullptr, IgnoreBlobInfo ),
+               E_GAMERUNTIME_INVALID_HANDLE );
+    EXPECT_EQ( save->XGameSaveEnumerateBlobInfoByName( nullptr, "st", nullptr, IgnoreBlobInfo ),
+               E_GAMERUNTIME_INVALID_HANDLE );
+
+    /* A real provider and container remain usable, and the measured Windows
+     * error order still rejects a missing callback only after a valid handle. */
+    Seed();
+    EXPECT_EQ( save->XGameSaveGetContainerInfo( provider, "Save", nullptr, IgnoreContainerInfo ), S_OK );
+    EXPECT_EQ( save->XGameSaveEnumerateBlobInfo( container, nullptr, IgnoreBlobInfo ), S_OK );
+    EXPECT_EQ( save->XGameSaveGetContainerInfo( provider, "Save", nullptr, nullptr ), E_INVALIDARG );
+    EXPECT_EQ( save->XGameSaveEnumerateBlobInfo( container, nullptr, nullptr ), E_INVALIDARG );
+
+    /* SetUp already selected connected storage. The file-based family must be
+     * refused before examining its arguments, as on Windows. */
+    INT64 quota = 1234;
+    IXGameSaveImpl3 *files = nullptr;
+    ASSERT_EQ( QueryApiImpl( CLSID_XGameSaveImpl, IID_IXGameSaveImpl3, reinterpret_cast<void **>( &files ) ), S_OK );
+    EXPECT_EQ( files->XGameSaveFilesGetRemainingQuota( user, scid, &quota ), ( HRESULT )0x8083000F );
+    files->Release();
+    EXPECT_EQ( quota, 1234 );
+    EXPECT_EQ( save->XGameSaveGetRemainingQuota( provider, &quota ), S_OK );
 }

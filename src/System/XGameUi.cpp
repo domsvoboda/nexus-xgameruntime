@@ -20,10 +20,17 @@
  */
 
 #include "XGameUi.h"
+#include "Threading/SizedResult.h"
 #include "GameInvite/Events.h"
 #include "GameInvite/PlayerPicker.h"
 
+#include "CustomDialogs.inc"
 #include "MessageDialog.inc"
+
+void ResetCustomDialogs() noexcept
+{
+    custom::reset();
+}
 
 HRESULT WINAPI XGameUiImpl::XGameUiShowSendGameInviteAsync( XAsyncBlock *async, XUserHandle requestingUser,
                                                             const char *sessionConfigurationId,
@@ -89,14 +96,14 @@ HRESULT WINAPI XGameUiImpl::XGameUiShowPlayerPickerResult( XAsyncBlock *async, U
 
 HRESULT WINAPI XGameUiImpl::XGameUiShowErrorDialogAsync( XAsyncBlock *async, HRESULT errorCode, const char *context )
 {
-    ( void )0;
-    return E_NOTIMPL;
+    if ( !async ) return E_INVALIDARG;
+    auto hr = custom::begin( async, &custom::errorIdentity, custom::Kind::Error, { context }, {}, {}, {}, 0, errorCode );
+    return hr == S_FALSE ? E_NOTIMPL : hr;
 }
 
 HRESULT WINAPI XGameUiImpl::XGameUiShowErrorDialogResult( XAsyncBlock *async )
 {
-    ( void )0;
-    return E_NOTIMPL;
+    return nexus::GetAsyncStatusForIdentity( async, &custom::errorIdentity );
 }
 
 HRESULT WINAPI XGameUiImpl::XGameUiSetNotificationPositionHint( XGameUiNotificationPositionHint position )
@@ -252,6 +259,13 @@ HRESULT WINAPI XGameUiImpl::XGameUiShowTextEntryAsync( XAsyncBlock *async, const
         delete ctx;
         return E_OUTOFMEMORY;
     }
+    auto customResult = custom::begin( async, &text_entry_identity, custom::Kind::Text,
+                                       { titleText, descriptionText, defaultText }, {}, {}, inputScope, maxTextLength );
+    if ( customResult != S_FALSE )
+    {
+        delete ctx;
+        return customResult;
+    }
     IXThreadingImpl *threading = nullptr;
     HRESULT hr =
         QueryApiImpl( CLSID_XThreadingImpl, IID_IXThreadingImpl, reinterpret_cast<void **>( &threading ) );
@@ -272,14 +286,8 @@ HRESULT WINAPI XGameUiImpl::XGameUiShowTextEntryResultSize( XAsyncBlock *async, 
     if ( !async || !size )
         return E_INVALIDARG;
     *size = 0;
-    IXThreadingImpl *threading = nullptr;
-    HRESULT hr =
-        QueryApiImpl( CLSID_XThreadingImpl, IID_IXThreadingImpl, reinterpret_cast<void **>( &threading ) );
-    if ( FAILED( hr ) )
-        return hr;
     SIZE_T bytes = 0;
-    hr = threading->XAsyncGetResultSize( async, &bytes );
-    threading->Release();
+    HRESULT hr = nexus::GetAsyncResultSizeForIdentity( async, &text_entry_identity, &bytes );
     if ( SUCCEEDED( hr ) )
     {
         if ( bytes > UINT_MAX )
@@ -301,7 +309,7 @@ HRESULT WINAPI XGameUiImpl::XGameUiShowTextEntryResult( XAsyncBlock *async, UINT
     if ( FAILED( hr ) )
         return hr;
     SIZE_T actual = 0;
-    hr = threading->XAsyncGetResult( async, &text_entry_identity, size, buffer, &actual );
+    hr = nexus::ReadSizedResult( threading, async, &text_entry_identity, size, buffer, &actual );
     threading->Release();
     if ( SUCCEEDED( hr ) && used )
         *used = static_cast<UINT32>( actual );
@@ -450,15 +458,15 @@ HRESULT WINAPI XGameUiImpl::XGameUiShowStateShareResult( XAsyncBlock *async )
 
 HRESULT WINAPI XGameUiImpl::XGameUiSetUiCallbacks( const XGameUiUiCallbacks *callbacks, BOOLEAN useSystemUiIfAvailable )
 {
-    ( void )0;
-    return E_NOTIMPL;
+    if ( !callbacks ) return E_INVALIDARG;
+    if ( useSystemUiIfAvailable ) return E_NOTIMPL;
+    return custom::install( *callbacks );
 }
 
 HRESULT WINAPI XGameUiImpl::XGameUiSetMessageDialogUiResponse( XGameUiCallbackHandle callbackHandle,
                                                                XGameUiMessageDialogButton response )
 {
-    ( void )0;
-    return E_NOTIMPL;
+    return custom::respond( callbackHandle, custom::Kind::Message, response );
 }
 
 HRESULT WINAPI XGameUiImpl::XGameUiSetPlayerPickerUiResponse( XGameUiCallbackHandle callbackHandle, UINT32 playerCount,
@@ -470,8 +478,7 @@ HRESULT WINAPI XGameUiImpl::XGameUiSetPlayerPickerUiResponse( XGameUiCallbackHan
 
 HRESULT WINAPI XGameUiImpl::XGameUiSetTextEntryUiResponse( XGameUiCallbackHandle callbackHandle, const char *response )
 {
-    ( void )0;
-    return E_NOTIMPL;
+    return custom::respond( callbackHandle, custom::Kind::Text, {}, response );
 }
 
 HRESULT WINAPI XGameUiImpl::XGameUiSetPlayerProfileCardUiResponse( XGameUiCallbackHandle callbackHandle )
@@ -500,8 +507,7 @@ HRESULT WINAPI XGameUiImpl::XGameUiSetMultiplayerActivityGameInviteUiResponse( X
 
 HRESULT WINAPI XGameUiImpl::XGameUiSetErrorDialogUiResponse( XGameUiCallbackHandle callbackHandle )
 {
-    ( void )0;
-    return E_NOTIMPL;
+    return custom::respond( callbackHandle, custom::Kind::Error );
 }
 
 IUnknown *GetGameUiInterface() noexcept

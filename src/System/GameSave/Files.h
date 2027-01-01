@@ -835,12 +835,13 @@ struct files_async
     LONG refs, canceled;
     XUserHandle user;
     char scid[129], folder[FILES_PATH];
+    HRESULT error;
 };
 static void files_async_release( struct files_async *ctx )
 {
     if ( !InterlockedDecrement( &ctx->refs ) )
     {
-        ( x_user_impl )->XUserCloseHandle( ctx->user );
+        if ( ctx->user ) ( x_user_impl )->XUserCloseHandle( ctx->user );
         free( ctx );
     }
 }
@@ -891,6 +892,12 @@ static HRESULT WINAPI files_async_provider( XAsyncOp op, const XAsyncProviderDat
     {
         struct files_worker *worker;
         HANDLE thread;
+        if ( ctx->error != S_OK )
+        {
+            ( threads )->XAsyncComplete( data->async, ctx->error, 0 );
+            hr = E_PENDING;
+            break;
+        }
         if ( !( worker = static_cast<std::remove_reference_t<decltype( worker )>>( calloc( 1, sizeof( *worker ) ) ) ) )
         {
             hr = E_OUTOFMEMORY;
@@ -931,8 +938,15 @@ HRESULT WINAPI XGameSaveImpl::XGameSaveFilesGetFolderWithUiAsync( XUserHandle us
     IXThreadingImpl *threads;
     char normalized[129];
     HRESULT hr;
-    if ( !user || !async || FAILED( files_normalize_scid( scid, normalized ) ) ) return E_INVALIDARG;
-    if ( !xuser_get_xuid( user ) ) return ( HRESULT )0x80830002;
+    if ( FAILED( hr = save_provider_select( SAVE_PROVIDER_FILES ) ) ) return hr;
+    if ( !async ) return E_INVALIDARG;
+    /* Windows starts this operation even for a null user or an invalid SCID
+     * and reports the validation failure through the asynchronous result. Do
+     * not create a session or directory before that completion. */
+    HRESULT deferred = S_OK;
+    if ( !user ) deferred = HRESULT_FROM_WIN32( ERROR_NO_SUCH_LOGON_SESSION );
+    else if ( FAILED( files_normalize_scid( scid, normalized ) ) ) deferred = E_INVALIDARG;
+    else if ( !xuser_get_xuid( user ) ) deferred = ( HRESULT )0x80830002;
     if ( FAILED( hr = QueryApiImpl( CLSID_XThreadingImpl, IID_IXThreadingImpl, ( void ** )&threads ) ) ) return hr;
     if ( !( ctx = static_cast<std::remove_reference_t<decltype( ctx )>>( calloc( 1, sizeof( *ctx ) ) ) ) )
     {
@@ -940,12 +954,16 @@ HRESULT WINAPI XGameSaveImpl::XGameSaveFilesGetFolderWithUiAsync( XUserHandle us
         return E_OUTOFMEMORY;
     }
     ctx->refs = 1;
-    strcpy( ctx->scid, normalized );
-    if ( FAILED( hr = ( x_user_impl )->XUserDuplicateHandle( user, &ctx->user ) ) )
+    ctx->error = deferred;
+    if ( SUCCEEDED( deferred ) )
     {
-        free( ctx );
-        ( threads )->Release();
-        return hr;
+        strcpy( ctx->scid, normalized );
+        if ( FAILED( hr = ( x_user_impl )->XUserDuplicateHandle( user, &ctx->user ) ) )
+        {
+            free( ctx );
+            ( threads )->Release();
+            return hr;
+        }
     }
     hr = ( threads )->XAsyncBegin( async, ctx, reinterpret_cast<const void *>( files_async_provider ),
                                    "XGameSaveFilesGetFolderWithUiAsync", files_async_provider );
@@ -959,8 +977,8 @@ HRESULT WINAPI XGameSaveImpl::XGameSaveFilesGetFolderWithUiResult( XAsyncBlock *
     HRESULT hr;
     if ( !async || !size || !folder ) return E_INVALIDARG;
     if ( FAILED( hr = QueryApiImpl( CLSID_XThreadingImpl, IID_IXThreadingImpl, ( void ** )&threads ) ) ) return hr;
-    hr = ( threads )->XAsyncGetResult( async, reinterpret_cast<const void *>( files_async_provider ), size, folder,
-                                       NULL );
+    hr = nexus::ReadSizedResult( threads, async, reinterpret_cast<const void *>( files_async_provider ), size, folder,
+                                 nullptr );
     ( threads )->Release();
     return hr;
 }
@@ -976,7 +994,13 @@ HRESULT WINAPI XGameSaveImpl::XGameSaveFilesGetRemainingQuota( XUserHandle user,
     char folder[FILES_PATH], cache[FILES_PATH], normalized[129];
     UINT64 total = 0;
     HRESULT hr;
-    if ( !user || !quota || FAILED( files_normalize_scid( scid, normalized ) ) ) return E_INVALIDARG;
+    if ( FAILED( hr = save_provider_select( SAVE_PROVIDER_FILES ) ) ) return hr;
+    if ( !quota ) return E_INVALIDARG;
+    *quota = 0;
+    /* Windows validates the user before the SCID and reports a missing logon
+     * session for a null user, not an invalid argument. */
+    if ( !user ) return HRESULT_FROM_WIN32( ERROR_NO_SUCH_LOGON_SESSION );
+    if ( FAILED( files_normalize_scid( scid, normalized ) ) ) return E_INVALIDARG;
     if ( !xuser_get_xuid( user ) ) return ( HRESULT )0x80830002;
     if ( FAILED( hr = files_roots( xuser_get_xuid( user ), normalized, folder, cache ) ) ) return hr;
     if ( FAILED( hr = files_walk( folder, "", files_quota_one, &total ) ) ) return hr;

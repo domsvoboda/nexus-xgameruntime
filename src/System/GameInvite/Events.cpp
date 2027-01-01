@@ -77,8 +77,7 @@ HRESULT Events::Register( EventKind kind, XTaskQueueHandle queue, void *context,
     registration->owner = this; registration->kind = kind; registration->callbacks = callbacks; registration->context = context;
     auto hr = QueryApiImpl( CLSID_XThreadingImpl, IID_IXThreadingImpl, reinterpret_cast<void **>( &registration->threading ) );
     if ( FAILED( hr ) ) return hr;
-    hr = queue ? registration->threading->XTaskQueueDuplicateHandle( queue, &registration->queue )
-               : registration->threading->XTaskQueueGetCurrentProcessTaskQueue( &registration->queue ) ? S_OK : E_FAIL;
+    hr = nexus::CopyPrivateQueue( registration->threading, queue, &registration->queue );
     if ( FAILED( hr ) ) return hr;
     std::unique_lock guard( lock );
     if ( serial == UINT64_MAX ) return E_OUTOFMEMORY;
@@ -189,7 +188,7 @@ DWORD WINAPI Events::Run( void *context )
         std::vector<std::string> reply;
         const auto *config = nexus::GetGameConfiguration();
         XUserHandle user = nullptr;
-        if ( config && SUCCEEDED( x_user_impl->XUserFindUserByLocalId( XUserLocalId{ 1 }, &user ) ) )
+        if ( config && SUCCEEDED( xuser_duplicate_current( &user ) ) )
         {
             const auto hr = events.transport.Exchange( { "hello-events", std::to_string( xuser_get_xuid( user ) ), std::to_string( config->titleId ) }, reply );
             if ( SUCCEEDED( hr ) )

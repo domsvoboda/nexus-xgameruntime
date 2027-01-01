@@ -10,6 +10,24 @@
 static char entitled_related[256][13];
 static UINT32 entitled_related_count;
 
+/* Catalog selection is not evidence of ownership. Use the same Store market
+ * for enumeration, prefetch and targeted requests even when Wine's UI locale
+ * is different. Preserve the locale fallback for older launchers. */
+static HRESULT store_market( char ( &market )[16] )
+{
+    DWORD length = GetEnvironmentVariableA( "NEXUS_STORE_MARKET", market, sizeof( market ) );
+    if ( !length && GetLastError() == ERROR_ENVVAR_NOT_FOUND )
+    {
+        WCHAR country[16];
+        strcpy( market, "US" );
+        if ( GetLocaleInfoEx( LOCALE_NAME_USER_DEFAULT, LOCALE_SISO3166CTRYNAME, country, ARRAY_SIZE( country ) ) )
+            WideCharToMultiByte( CP_UTF8, 0, country, -1, market, sizeof( market ), NULL, NULL );
+        length = strlen( market );
+    }
+    return length == 2 && market[0] >= 'A' && market[0] <= 'Z' && market[1] >= 'A' && market[1] <= 'Z'
+               ? S_OK : E_INVALIDARG;
+}
+
 static BOOL entitled_id( const char *text )
 {
     UINT32 i;
@@ -87,14 +105,13 @@ static HRESULT entitled_store_create( XUserHandle user, XStoreContextHandle *out
     *out = NULL;
     if ( !( context = static_cast<std::remove_reference_t<decltype( context )>>( calloc( 1, sizeof( *context ) ) ) ) )
         return E_OUTOFMEMORY;
-    /* Do not borrow the caller's XUser pointer. The existing receipt transport
-     * uses the service's authenticated Store account, not Xbox profile metadata. */
-    context->xuid = user ? xuser_get_xuid( user ) : 0;
-    if ( user && !context->xuid )
-    {
-        free( context );
-        return E_INVALIDARG;
-    }
+    /* The PC StoreAPI is account-wide: XStoreCreateContext ignores the XUser
+     * argument and uses the Microsoft Store account signed into the device.
+     * Never dereference that profile or reject a valid title handle because
+     * its Xbox identity is absent or differs from the Store account. The
+     * receipt transport already authenticates the Store account separately. */
+    ( void )user;
+    context->xuid = 0;
     AcquireSRWLockExclusive( &entitled_stores_lock );
     if ( !++entitled_next_store_serial ) ++entitled_next_store_serial;
     context->serial = entitled_next_store_serial;
@@ -105,7 +122,7 @@ static HRESULT entitled_store_create( XUserHandle user, XStoreContextHandle *out
     return S_OK;
 }
 
-static void entitled_store_close( XStoreContextHandle handle )
+static void entitled_store_close( XStoreContextHandle handle, void ( *notify )( XStoreContextHandle ) = nullptr )
 {
     struct entitled_store_context **link, *context;
     AcquireSRWLockExclusive( &entitled_stores_lock );
@@ -114,7 +131,10 @@ static void entitled_store_close( XStoreContextHandle handle )
     context = *link;
     if ( context ) *link = context->next;
     ReleaseSRWLockExclusive( &entitled_stores_lock );
-    if ( context ) game_license_close_store( context->serial );
+    if ( !context ) return;
+    game_license_close_store( context->serial );
+    // The address must not be reused before the diagnostic event returns.
+    if ( notify ) notify( handle );
     free( context );
 }
 
@@ -140,6 +160,16 @@ static HRESULT entitled_store_user( XStoreContextHandle handle, UINT64 *xuid )
     return entitled_store_identity( handle, xuid, NULL );
 }
 
+/* Availability is passed by value, without Actions. Retain the identity of
+ * each eligible offer independently of the caller-visible SKU arrays. */
+struct catalog_purchase_offer
+{
+    UINT32 product;
+    const char *id, *currency;
+    INT64 end;
+    float price, base;
+    catalog_purchase_offer *next;
+};
 struct entitled_snapshot
 {
     LONG refs;
@@ -148,6 +178,7 @@ struct entitled_snapshot
     UINT64 proof_until; /* Only set after actual signed-receipt verification. */
     char session_binding[257]; /* Backend session that issued the signed proof. */
     XStoreProduct *products;
+    catalog_purchase_offer *offers;
 };
 struct entitled_page
 {
@@ -174,6 +205,11 @@ static void entitled_snapshot_release( struct entitled_snapshot *snapshot )
 {
     UINT32 i, j;
     if ( InterlockedDecrement( &snapshot->refs ) ) return;
+    while ( auto offer = snapshot->offers )
+    {
+        snapshot->offers = offer->next;
+        free( offer );
+    }
     for ( i = 0; i < snapshot->count; i++ )
     {
         XStoreProduct *p = &snapshot->products[i];
@@ -702,7 +738,7 @@ static HRESULT entitled_begin( XStoreContextHandle store, UINT32 kinds, UINT32 p
     xmlNodePtr root;
     xmlChar *bytes = NULL;
     char kind[16], language[128] = "en-US", market[16] = "US";
-    WCHAR locale[85], country[16];
+    WCHAR locale[85];
     UINT64 xuid, serial;
     UINT32 i;
     int size;
@@ -713,8 +749,7 @@ static HRESULT entitled_begin( XStoreContextHandle store, UINT32 kinds, UINT32 p
     if ( !entitled_id( GetStoreProductId() ) ) return E_GAME_MISSING_GAME_CONFIG;
     if ( GetUserDefaultLocaleName( locale, ARRAY_SIZE( locale ) ) )
         WideCharToMultiByte( CP_UTF8, 0, locale, -1, language, sizeof( language ), NULL, NULL );
-    if ( GetLocaleInfoEx( LOCALE_NAME_USER_DEFAULT, LOCALE_SISO3166CTRYNAME, country, ARRAY_SIZE( country ) ) )
-        WideCharToMultiByte( CP_UTF8, 0, country, -1, market, sizeof( market ), NULL, NULL );
+    if ( FAILED( store_market( market ) ) ) return E_INVALIDARG;
     if ( !( doc = xmlNewDoc( BAD_CAST "1.0" ) ) ) return E_OUTOFMEMORY;
     if ( !( root = xmlNewNode( NULL, BAD_CAST "Request" ) ) )
     {

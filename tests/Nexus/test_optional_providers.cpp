@@ -93,6 +93,15 @@ TEST( NexusOptionalProviders, PreferredUdpPortAgreesWithAsyncResult )
     ASSERT_TRUE( network );
     ASSERT_TRUE( threads );
 
+    UINT64 limit = 123;
+    for ( unsigned i = 0; i < 3; ++i )
+    {
+        ASSERT_EQ( network->XNetworkingQueryConfigurationSetting( XNetworkingConfigurationSetting( i ), &limit ), S_OK );
+        EXPECT_EQ( limit, UINT64_MAX );
+    }
+    EXPECT_EQ( network->XNetworkingQueryConfigurationSetting( XNetworkingConfigurationSetting( 3 ), &limit ), E_INVALIDARG );
+    EXPECT_EQ( limit, 0u );
+    EXPECT_EQ( network->XNetworkingQueryConfigurationSetting( XNetworkingConfigurationSetting( 0 ), nullptr ), E_INVALIDARG );
     UINT16 sync_port = 0xffff, async_port = 0xffff;
     EXPECT_EQ( network->XNetworkingQueryPreferredLocalUdpMultiplayerPort( nullptr ), E_INVALIDARG );
     ASSERT_EQ( network->XNetworkingQueryPreferredLocalUdpMultiplayerPort( &sync_port ), S_OK );
@@ -156,7 +165,7 @@ TEST( NexusOptionalAbi, XGameUiLegacyClassIdReturnsOwnedDefaultInterface )
     // Discovery yields the real provider; unsupported UI operations still report failure.
     using SetUiCallbacks = HRESULT( WINAPI * )( void *, const XGameUiUiCallbacks *, BOOLEAN );
     const auto table = *reinterpret_cast<void ***>( legacy.get() );
-    EXPECT_EQ( reinterpret_cast<SetUiCallbacks>( table[42] )( legacy.get(), nullptr, false ), E_NOTIMPL );
+    EXPECT_EQ( reinterpret_cast<SetUiCallbacks>( table[42] )( legacy.get(), nullptr, false ), E_INVALIDARG );
 
     EXPECT_EQ( module.Query( CLSID_XGameUiImpl, CLSID_XGameUiImpl, nullptr ), E_POINTER );
     result = reinterpret_cast<void *>( 1 );
@@ -204,11 +213,164 @@ TEST( NexusOptionalAbi, XGameUiExactCompatibleIidIsX64Only )
     for ( auto slot : { 21, 23, 29, 33 } ) EXPECT_EQ( reinterpret_cast<Result>( table[slot] )( ui.get(), nullptr, &untouched ), E_NOTIMPL );
     EXPECT_TRUE( untouched );
     reinterpret_cast<Close>( table[35] )( ui.get(), nullptr );
-    EXPECT_EQ( reinterpret_cast<Last>( table[50] )( ui.get(), nullptr ), E_NOTIMPL );
+    EXPECT_EQ( reinterpret_cast<Last>( table[50] )( ui.get(), nullptr ), E_INVALIDARG );
 #else
     EXPECT_EQ( module.Query( CLSID_XGameUiImpl, iid, &result ), E_NOINTERFACE );
     EXPECT_EQ( result, nullptr );
 #endif
+}
+
+TEST( NexusCustomDialogs, DispatchCopiesInputsAndClaimsResponsesExactlyOnce )
+{
+    Module module;
+    auto ui = static_cast<IXGameUiImpl4 *>( module.Query( CLSID_XGameUiImpl, IID_IXGameUiImpl4 ) );
+    auto threads = static_cast<IXThreadingImpl *>( module.Query( CLSID_XThreadingImpl, IID_IXThreadingImpl ) );
+    ASSERT_TRUE( ui && threads );
+    XTaskQueueHandle queue{};
+    constexpr auto manual = XTaskQueueDispatchMode::Manual;
+    ASSERT_EQ( threads->XTaskQueueCreate( manual, manual, &queue ), S_OK );
+    using Button = XGameUiMessageDialogButton;
+    struct Context
+    {
+        IXGameUiImpl4 *ui;
+        XGameUiCallbackHandle last{};
+        unsigned calls{};
+    } state{ ui };
+    XGameUiUiCallbacks callbacks{}, empty{};
+    callbacks.context = &state;
+    callbacks.showMessageDialogCallback = []( XGameUiCallbackHandle h, XTaskQueueHandle queue, const char *title,
+        const char *, const char *, const char *, const char *third, Button, Button, void *p ) WINAPI {
+        auto &s = *static_cast<Context *>( p );
+        ++s.calls;
+        EXPECT_NE( queue, nullptr );
+        EXPECT_STREQ( title, "Test" );
+        EXPECT_EQ( third, nullptr );
+        EXPECT_EQ( s.ui->XGameUiSetTextEntryUiResponse( h, "wrong" ), E_INVALIDARG );
+        EXPECT_EQ( s.ui->XGameUiSetMessageDialogUiResponse( h, Button::Third ), E_INVALIDARG );
+        EXPECT_EQ( s.ui->XGameUiSetMessageDialogUiResponse( h, Button::Second ), S_OK );
+        EXPECT_EQ( s.ui->XGameUiSetMessageDialogUiResponse( h, Button::Second ), E_INVALIDARG );
+    };
+    callbacks.showTextEntryCallback = []( XGameUiCallbackHandle h, XTaskQueueHandle, const char *, const char *,
+        const char *, XGameUiTextEntryInputScope, UINT32 limit, void *p ) WINAPI {
+        auto &s = *static_cast<Context *>( p );
+        ++s.calls;
+        EXPECT_EQ( limit, 3u );
+        s.last = h;
+    };
+    callbacks.showErrorDialogCallback = []( XGameUiCallbackHandle h, XTaskQueueHandle, HRESULT hr, const char *body,
+                                            void *p ) WINAPI {
+        auto &s = *static_cast<Context *>( p );
+        ++s.calls;
+        EXPECT_EQ( hr, E_FAIL );
+        EXPECT_STREQ( body, "body" );
+        EXPECT_EQ( s.ui->XGameUiSetErrorDialogUiResponse( h ), S_OK );
+    };
+    EXPECT_EQ( ui->XGameUiSetUiCallbacks( &callbacks, true ), E_NOTIMPL );
+    ASSERT_EQ( ui->XGameUiSetUiCallbacks( &callbacks, false ), S_OK );
+    callbacks = {};
+    XAsyncBlock async{};
+    async.queue = queue;
+    char title[] = "Test";
+    ASSERT_EQ( ui->XGameUiShowMessageDialogAsync( &async, title, "body", "Yes", "No", nullptr,
+                                                  Button::First, Button::Second ), S_OK );
+    title[0] = '!';
+    EXPECT_EQ( ui->XGameUiSetUiCallbacks( &empty, false ), E_PENDING );
+    ASSERT_TRUE( threads->XTaskQueueDispatch( queue, XTaskQueuePort::Work, 2000 ) );
+    Button selected{};
+    UINT32 used = 42;
+    EXPECT_EQ( ui->XGameUiShowTextEntryResultSize( &async, &used ), E_INVALIDARG );
+    EXPECT_EQ( ui->XGameUiShowMessageDialogResult( &async, &selected ), S_OK );
+    EXPECT_EQ( selected, Button::Second );
+    ASSERT_EQ( ui->XGameUiShowErrorDialogAsync( &async, E_FAIL, "body" ), S_OK );
+    ASSERT_TRUE( threads->XTaskQueueDispatch( queue, XTaskQueuePort::Work, 2000 ) );
+    EXPECT_EQ( ui->XGameUiShowErrorDialogResult( &async ), S_OK );
+    for ( int i = 0; i < 3; ++i )
+    {
+        const auto old = state.last;
+        ASSERT_EQ( ui->XGameUiShowTextEntryAsync( &async, nullptr, nullptr, nullptr, {}, 3 ), S_OK );
+        if ( i == 2 ) threads->XAsyncCancel( &async );
+        ASSERT_TRUE( threads->XTaskQueueDispatch( queue, XTaskQueuePort::Work, 2000 ) );
+        if ( i == 1 ) threads->XAsyncCancel( &async );
+        EXPECT_EQ( ui->XGameUiSetTextEntryUiResponse( old, "bad" ), E_INVALIDARG );
+        if ( i )
+        {
+            EXPECT_EQ( threads->XAsyncGetStatus( &async, FALSE ), E_ABORT );
+            EXPECT_EQ( ui->XGameUiSetTextEntryUiResponse( state.last, "bad" ), E_INVALIDARG );
+            continue;
+        }
+        EXPECT_EQ( threads->XAsyncGetStatus( &async, FALSE ), E_PENDING );
+        EXPECT_EQ( ui->XGameUiSetTextEntryUiResponse( state.last, "long" ), E_INVALIDARG );
+        EXPECT_EQ( ui->XGameUiSetTextEntryUiResponse( state.last, "\xff" ), E_INVALIDARG );
+        EXPECT_EQ( ui->XGameUiSetTextEntryUiResponse( state.last, "abc" ), S_OK );
+        char buffer[5] = "!!!!";
+        EXPECT_EQ( ui->XGameUiShowTextEntryResult( &async, 3, buffer, &used ), HRESULT_FROM_WIN32( ERROR_INSUFFICIENT_BUFFER ) );
+        EXPECT_STREQ( buffer, "!!!!" );
+        EXPECT_EQ( ui->XGameUiShowTextEntryResult( &async, 4, buffer, &used ), S_OK );
+        EXPECT_EQ( used, 4u );
+        EXPECT_STREQ( buffer, "abc" );
+    }
+    EXPECT_EQ( state.calls, 4u );
+    EXPECT_EQ( ui->XGameUiSetUiCallbacks( &empty, false ), S_OK );
+    threads->XTaskQueueCloseHandle( queue );
+    threads->Release();
+    ui->Release();
+}
+
+TEST( NexusCustomDialogs, ShutdownRevokesQueuedAndInFlightCallsWithoutWaitingOnUnreadPayloads )
+{
+    Module module;
+    auto shutdown = reinterpret_cast<HRESULT( WINAPI * )()>(
+        GetProcAddress( GetModuleHandleW( L"xgameruntime.dll" ), "UninitializeApiImpl" ) );
+    auto ui = static_cast<IXGameUiImpl4 *>( module.Query( CLSID_XGameUiImpl, IID_IXGameUiImpl4 ) );
+    auto threads = static_cast<IXThreadingImpl *>( module.Query( CLSID_XThreadingImpl, IID_IXThreadingImpl ) );
+    ASSERT_TRUE( ui && threads && shutdown );
+    XTaskQueueHandle queue{};
+    constexpr auto manual = XTaskQueueDispatchMode::Manual;
+    ASSERT_EQ( threads->XTaskQueueCreate( manual, manual, &queue ), S_OK );
+    struct State { IXGameUiImpl4 *ui; unsigned calls{}; XGameUiCallbackHandle token{}; } old{ ui }, fresh{ ui };
+    XGameUiUiCallbacks cb{};
+    cb.context = &old;
+    cb.showErrorDialogCallback = []( XGameUiCallbackHandle h, XTaskQueueHandle, HRESULT, const char *, void *p ) WINAPI {
+        auto &s = *static_cast<State *>( p );
+        ++s.calls;
+        s.token = h;
+    };
+    cb.showTextEntryCallback = []( XGameUiCallbackHandle h, XTaskQueueHandle, const char *, const char *, const char *,
+                                   XGameUiTextEntryInputScope, UINT32, void *p ) WINAPI {
+        auto &s = *static_cast<State *>( p );
+        ++s.calls;
+        EXPECT_EQ( s.ui->XGameUiSetTextEntryUiResponse( h, "yes" ), S_OK );
+    };
+    ASSERT_EQ( ui->XGameUiSetUiCallbacks( &cb, false ), S_OK );
+    XAsyncBlock unread{}, delayed{}, queued{}, next{};
+    unread.queue = delayed.queue = queued.queue = next.queue = queue;
+    ASSERT_EQ( ui->XGameUiShowTextEntryAsync( &unread, nullptr, nullptr, nullptr, {}, 3 ), S_OK );
+    ASSERT_TRUE( threads->XTaskQueueDispatch( queue, XTaskQueuePort::Work, 2000 ) );
+    ASSERT_EQ( ui->XGameUiShowErrorDialogAsync( &delayed, E_FAIL, nullptr ), S_OK );
+    ASSERT_TRUE( threads->XTaskQueueDispatch( queue, XTaskQueuePort::Work, 2000 ) );
+    ASSERT_EQ( ui->XGameUiShowErrorDialogAsync( &queued, E_FAIL, nullptr ), S_OK );
+    EXPECT_EQ( shutdown(), S_OK );
+    EXPECT_EQ( ui->XGameUiSetErrorDialogUiResponse( old.token ), E_INVALIDARG );
+    EXPECT_EQ( ui->XGameUiShowErrorDialogResult( &delayed ), E_ABORT );
+    EXPECT_EQ( ui->XGameUiShowErrorDialogAsync( &next, E_FAIL, nullptr ), E_NOTIMPL );
+    cb.context = &fresh;
+    ASSERT_EQ( ui->XGameUiSetUiCallbacks( &cb, false ), S_OK );
+    ASSERT_TRUE( threads->XTaskQueueDispatch( queue, XTaskQueuePort::Work, 2000 ) );
+    EXPECT_EQ( ui->XGameUiShowErrorDialogResult( &queued ), E_ABORT );
+    EXPECT_EQ( old.calls, 2u );
+    EXPECT_EQ( fresh.calls, 0u );
+    char value[4]{};
+    EXPECT_EQ( ui->XGameUiShowTextEntryResult( &unread, sizeof( value ), value, nullptr ), S_OK );
+    EXPECT_STREQ( value, "yes" );
+    ASSERT_EQ( ui->XGameUiShowErrorDialogAsync( &next, E_FAIL, nullptr ), S_OK );
+    ASSERT_TRUE( threads->XTaskQueueDispatch( queue, XTaskQueuePort::Work, 2000 ) );
+    EXPECT_EQ( fresh.calls, 1u );
+    ASSERT_EQ( ui->XGameUiSetErrorDialogUiResponse( fresh.token ), S_OK );
+    EXPECT_EQ( ui->XGameUiShowErrorDialogResult( &next ), S_OK );
+    EXPECT_EQ( shutdown(), S_OK );
+    threads->XTaskQueueCloseHandle( queue );
+    threads->Release();
+    ui->Release();
 }
 
 TEST( NexusMessageDialog, ValidatesInputsAndCancelsBeforeShowing )
@@ -459,7 +621,12 @@ TEST( NexusOptionalAbi, IXAccessibilityImpl2OriginalSlotsRemainCallable )
         // Frozen original C table slot 5: x_accessibility_XHighContrastGetMode
         using Function = HRESULT( WINAPI * )( void *self, XHighContrastMode *mode );
         auto call = reinterpret_cast<Function>( table[5] );
-        EXPECT_EQ( call( object, {} ), E_NOTIMPL );
+        EXPECT_EQ( call( object, {} ), E_POINTER );
+        HIGHCONTRASTW settings{ sizeof( settings ) };
+        ASSERT_TRUE( SystemParametersInfoW( SPI_GETHIGHCONTRAST, sizeof( settings ), &settings, 0 ) );
+        XHighContrastMode mode = XHighContrastMode::Other;
+        ASSERT_EQ( call( object, &mode ), S_OK );
+        EXPECT_EQ( mode != XHighContrastMode::Off, !!( settings.dwFlags & HCF_HIGHCONTRASTON ) );
     }
     {
         // Frozen original C table slot 6: x_accessibility_XSpeechToTextSetPositionHint
@@ -1120,32 +1287,33 @@ TEST( NexusOptionalAbi, IXGameUiImpl4OriginalSlotsRemainCallable )
             UINT32 selectFromPlayersCount, const UINT64 *selectFromPlayers, UINT32 preSelectedPlayersCount,
             UINT64 *preSelectedPlayers, UINT32 minSelectionCount, UINT32 maxSelectionCount );
         auto call = reinterpret_cast<Function>( table[11] );
-        EXPECT_EQ( call( object, {}, {}, {}, {}, {}, {}, {}, {}, {} ), E_NOTIMPL );
+        // The player picker is already implemented, including null validation.
+        EXPECT_EQ( call( object, {}, {}, {}, {}, {}, {}, {}, {}, {} ), E_INVALIDARG );
     }
     {
         // Frozen original C table slot 12: x_game_ui_XGameUiShowPlayerPickerResultCount
         using Function = HRESULT( WINAPI * )( void *self, XAsyncBlock *async, UINT32 *resultPlayersCount );
         auto call = reinterpret_cast<Function>( table[12] );
-        EXPECT_EQ( call( object, {}, {} ), E_NOTIMPL );
+        EXPECT_EQ( call( object, {}, {} ), E_INVALIDARG );
     }
     {
         // Frozen original C table slot 13: x_game_ui_XGameUiShowPlayerPickerResult
         using Function = HRESULT( WINAPI * )( void *self, XAsyncBlock *async, UINT32 resultPlayersCount,
                                               UINT64 *resultPlayers, UINT32 *resultPlayersUsed );
         auto call = reinterpret_cast<Function>( table[13] );
-        EXPECT_EQ( call( object, {}, {}, {}, {} ), E_NOTIMPL );
+        EXPECT_EQ( call( object, {}, {}, {}, {} ), E_INVALIDARG );
     }
     {
         // Frozen original C table slot 14: x_game_ui_XGameUiShowErrorDialogAsync
         using Function = HRESULT( WINAPI * )( void *self, XAsyncBlock *async, HRESULT errorCode, const char *context );
         auto call = reinterpret_cast<Function>( table[14] );
-        EXPECT_EQ( call( object, {}, {}, {} ), E_NOTIMPL );
+        EXPECT_EQ( call( object, {}, {}, {} ), E_INVALIDARG );
     }
     {
         // Frozen original C table slot 15: x_game_ui_XGameUiShowErrorDialogResult
         using Function = HRESULT( WINAPI * )( void *self, XAsyncBlock *async );
         auto call = reinterpret_cast<Function>( table[15] );
-        EXPECT_EQ( call( object, {} ), E_NOTIMPL );
+        EXPECT_EQ( call( object, {} ), E_INVALIDARG );
     }
     {
         // Frozen original C table slot 16: x_game_ui_XGameUiSetNotificationPositionHint
@@ -1336,14 +1504,14 @@ TEST( NexusOptionalAbi, IXGameUiImpl4OriginalSlotsRemainCallable )
         using Function =
             HRESULT( WINAPI * )( void *self, const XGameUiUiCallbacks *callbacks, BOOLEAN useSystemUiIfAvailable );
         auto call = reinterpret_cast<Function>( table[42] );
-        EXPECT_EQ( call( object, {}, {} ), E_NOTIMPL );
+        EXPECT_EQ( call( object, {}, {} ), E_INVALIDARG );
     }
     {
         // Frozen original C table slot 43: x_game_ui_XGameUiSetMessageDialogUiResponse
         using Function = HRESULT( WINAPI * )( void *self, XGameUiCallbackHandle callbackHandle,
                                               XGameUiMessageDialogButton response );
         auto call = reinterpret_cast<Function>( table[43] );
-        EXPECT_EQ( call( object, {}, {} ), E_NOTIMPL );
+        EXPECT_EQ( call( object, {}, {} ), E_INVALIDARG );
     }
     {
         // Frozen original C table slot 44: x_game_ui_XGameUiSetPlayerPickerUiResponse
@@ -1356,7 +1524,7 @@ TEST( NexusOptionalAbi, IXGameUiImpl4OriginalSlotsRemainCallable )
         // Frozen original C table slot 45: x_game_ui_XGameUiSetTextEntryUiResponse
         using Function = HRESULT( WINAPI * )( void *self, XGameUiCallbackHandle callbackHandle, const char *response );
         auto call = reinterpret_cast<Function>( table[45] );
-        EXPECT_EQ( call( object, {}, {} ), E_NOTIMPL );
+        EXPECT_EQ( call( object, {}, {} ), E_INVALIDARG );
     }
     {
         // Frozen original C table slot 46: x_game_ui_XGameUiSetPlayerProfileCardUiResponse
@@ -1386,7 +1554,7 @@ TEST( NexusOptionalAbi, IXGameUiImpl4OriginalSlotsRemainCallable )
         // Frozen original C table slot 50: x_game_ui_XGameUiSetErrorDialogUiResponse
         using Function = HRESULT( WINAPI * )( void *self, XGameUiCallbackHandle callbackHandle );
         auto call = reinterpret_cast<Function>( table[50] );
-        EXPECT_EQ( call( object, {} ), E_NOTIMPL );
+        EXPECT_EQ( call( object, {} ), E_INVALIDARG );
     }
     object->Release();
 }

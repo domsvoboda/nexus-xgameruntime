@@ -5,7 +5,7 @@ struct installation_monitor
 {
     LONG refs;
     struct installation_monitor *next;
-    BOOL closed, refresh_pending, notifying;
+    BOOL closed, refresh_pending, notifying, require_payload;
     SRWLOCK refresh_lock;
     char identifier[33];
     UINT32 count, interval, unchanged;
@@ -86,7 +86,7 @@ static HRESULT installation_snapshot( struct installation_monitor *monitor, XPac
 {
     struct chunk_snapshot *snapshot;
     UINT i, j;
-    BOOL ready, matched;
+    BOOL ready;
     BOOL selected[CHUNKS_MAX] = { 0 };
     const WCHAR *last = NULL;
     UINT64 total = 0;
@@ -97,41 +97,34 @@ static HRESULT installation_snapshot( struct installation_monitor *monitor, XPac
     if ( FAILED( hr = chunks_load( monitor->identifier, TRUE, &snapshot, monitor->count, monitor->selectors ) ) )
         return hr;
     ready = snapshot->registration == XPackageChunkAvailability::Ready;
-    if ( !monitor->count )
+    unsigned required = 0, matched = 0;
+    for ( j = 0; j < snapshot->count; ++j )
     {
-        for ( j = 0; j < snapshot->count; j++ )
-        {
-            selected[j] = TRUE;
-            ready &= snapshot->chunks[j].availability == XPackageChunkAvailability::Ready;
-        }
+        if ( !chunks_selected( &snapshot->chunks[j], monitor->count, monitor->selectors, &matched ) ) continue;
+        selected[j] = TRUE;
     }
+    if ( snapshot->feature_status && FAILED( hr = chunks_feature_language( snapshot, selected, &ready ) ) )
+    {
+        chunks_free( snapshot );
+        return hr;
+    }
+    for ( j = 0; j < snapshot->count; ++j )
+        if ( selected[j] ) ready &= snapshot->chunks[j].availability == XPackageChunkAvailability::Ready;
     for ( i = 0; i < monitor->count; i++ )
     {
         const XPackageChunkSelector *selector = &monitor->selectors[i];
-        int attribute = selector->type == XPackageChunkSelectorType::Language ? 0
-                        : selector->type == XPackageChunkSelectorType::Tag    ? 1
-                                                                              : 2;
-        matched = FALSE;
-        for ( j = 0; j < snapshot->count; j++ )
+        if ( selector->type == XPackageChunkSelectorType::Chunk )
         {
-            struct installed_chunk *chunk = &snapshot->chunks[j];
-            if ( chunk->numeric_alias && selector->type != XPackageChunkSelectorType::Chunk ) continue;
-            if ( selector->type == XPackageChunkSelectorType::Chunk
-                     ? chunk->id == selector->chunkId
-                     : chunks_contains( chunk->attributes[attribute], selector->language, attribute == 0 ) )
-            {
-                matched = TRUE;
-                selected[j] = TRUE;
-                ready &= chunk->availability == XPackageChunkAvailability::Ready;
-            }
-            else if ( selector->type != XPackageChunkSelectorType::Chunk && !chunk->attributes[attribute] )
-            {
-                selected[j] = TRUE;
-                ready &= chunk->availability == XPackageChunkAvailability::Ready;
-            }
+            for ( j = 0; j < snapshot->count; ++j )
+                if ( selected[j] && snapshot->chunks[j].id == selector->chunkId ) break;
+            if ( j == snapshot->count ) ready = FALSE;
         }
-        ready &= matched;
+        else required |= selector->type == XPackageChunkSelectorType::Language ? 1u :
+                         selector->type == XPackageChunkSelectorType::Tag ? 2u : 4u;
     }
+    /* Common files alone cannot prove that a requested language, tag or
+     * feature exists. An explicit numeric list identifies the chunks itself. */
+    if ( !( matched & 8 ) && ( matched & required ) != required ) ready = FALSE;
     if ( ready )
     {
         /* A complete extracted selection has a real installed byte total.
@@ -155,6 +148,22 @@ static HRESULT installation_snapshot( struct installation_monitor *monitor, XPac
             total += file->bytes;
             last = file->path;
         }
+        /* Registration files alone or an empty declaration cannot satisfy an
+         * installation request. Each selected chunk needs a real file. */
+        if ( monitor->require_payload )
+        {
+            BOOL present[CHUNKS_MAX]{};
+            for ( j = 0; j < snapshot->file_count; ++j )
+                if ( snapshot->files[j].chunk < CHUNKS_MAX ) present[snapshot->files[j].chunk] = TRUE;
+            bool any = false;
+            for ( j = 0; j < snapshot->count; ++j )
+                if ( selected[j] )
+                {
+                    any = true;
+                    if ( !present[j] ) { chunks_free( snapshot ); return S_OK; }
+                }
+            if ( !any ) { chunks_free( snapshot ); return S_OK; }
+        }
         progress->totalBytes = progress->installedBytes = progress->launchBytes = total;
         progress->completed = progress->launchable = TRUE;
     }
@@ -162,12 +171,12 @@ static HRESULT installation_snapshot( struct installation_monitor *monitor, XPac
     return S_OK;
 }
 
-static HRESULT installation_refresh( struct installation_monitor *monitor )
+static BOOLEAN installation_refresh( struct installation_monitor *monitor )
 {
     XPackageInstallationProgress progress;
-    HRESULT hr;
+    BOOLEAN changed = FALSE;
     AcquireSRWLockExclusive( &monitor->refresh_lock );
-    hr = installation_snapshot( monitor, &progress );
+    installation_snapshot( monitor, &progress );
     AcquireSRWLockExclusive( &installation_lock );
     /* Invalid/disappearing metadata must never retain a stale complete result. */
     if ( !monitor->closed &&
@@ -177,14 +186,15 @@ static HRESULT installation_refresh( struct installation_monitor *monitor )
            monitor->progress.launchBytes != progress.launchBytes ) )
     {
         monitor->progress = progress;
+        changed = TRUE;
         monitor->unchanged = 0;
         ++monitor->revision;
     }
-    else if ( !monitor->closed && !progress.completed && monitor->unchanged < 3 )
+    else if ( !monitor->closed && monitor->unchanged < 12 )
         ++monitor->unchanged;
     ReleaseSRWLockExclusive( &installation_lock );
     ReleaseSRWLockExclusive( &monitor->refresh_lock );
-    return hr;
+    return changed;
 }
 
 static void installation_notify( struct installation_monitor *monitor );
@@ -302,7 +312,7 @@ static void installation_schedule( struct installation_monitor *monitor )
     UINT64 delay;
     AcquireSRWLockExclusive( &installation_lock );
     /* No progress may be polled more slowly than the requested minimum, but
-     * never stop watching missing content. Explicit Update remains immediate.
+     * never stop watching a complete snapshot. Explicit Update remains immediate.
      * Bound the extra delay to five seconds and preserve larger caller minima. */
     delay = monitor->interval;
     if ( delay < 5000 )
@@ -310,7 +320,7 @@ static void installation_schedule( struct installation_monitor *monitor )
         delay <<= monitor->unchanged;
         if ( delay > 5000 ) delay = 5000;
     }
-    schedule = !monitor->closed && monitor->interval && !monitor->progress.completed && !monitor->refresh_pending;
+    schedule = !monitor->closed && monitor->interval && !monitor->refresh_pending;
     if ( schedule )
     {
         monitor->refresh_pending = TRUE;
@@ -330,12 +340,11 @@ static void installation_schedule( struct installation_monitor *monitor )
     }
 }
 
-static HRESULT installation_create( const char *identifier, UINT32 count, XPackageChunkSelector *selectors,
-                                    UINT32 interval, XTaskQueueHandle queue, XPackageInstallationMonitorHandle *out )
+static HRESULT installation_prepare( const char *identifier, UINT32 count, XPackageChunkSelector *selectors,
+                                     UINT32 interval, installation_monitor **out )
 {
     struct installation_monitor *monitor;
     UINT i;
-    XTaskQueuePortHandle work, completion;
     HRESULT hr;
     if ( !out ) return E_INVALIDARG;
     *out = NULL;
@@ -368,6 +377,11 @@ static HRESULT installation_create( const char *identifier, UINT32 count, XPacka
                 hr = E_INVALIDARG;
                 break;
             }
+            const char *cursor = selectors[i].language;
+            char token[CHUNKS_TEXT_MAX + 1];
+            if ( cursor[strlen( cursor ) - 1] == ';' ) hr = E_INVALIDARG;
+            while ( chunks_token( &cursor, token ) ) if ( !token[0] ) hr = E_INVALIDARG;
+            if ( FAILED( hr ) ) break;
             if ( !( copy->language = strdup( selectors[i].language ) ) )
             {
                 hr = E_OUTOFMEMORY;
@@ -381,13 +395,23 @@ static HRESULT installation_create( const char *identifier, UINT32 count, XPacka
         }
         monitor->count++;
     }
-    if ( SUCCEEDED( hr ) ) hr = installation_snapshot( monitor, &monitor->progress );
-    if ( SUCCEEDED( hr ) && interval )
+    if ( FAILED( hr ) ) installation_release( monitor );
+    else *out = monitor;
+    return hr;
+}
+
+/* Takes ownership of the prepared selectors, including on failure. Only an
+ * already complete installation can satisfy a request without a host transfer. */
+static HRESULT installation_start( installation_monitor *monitor, XTaskQueueHandle queue,
+                                   XPackageInstallationMonitorHandle *out, bool require_complete )
+{
+    XTaskQueuePortHandle work, completion;
+    monitor->require_payload = require_complete;
+    HRESULT hr = installation_snapshot( monitor, &monitor->progress );
+    if ( SUCCEEDED( hr ) && require_complete && !monitor->progress.completed ) hr = E_NOTIMPL;
+    if ( SUCCEEDED( hr ) && monitor->interval )
     {
-        if ( queue )
-            hr = ( x_threading_impl )->XTaskQueueDuplicateHandle( queue, &monitor->queue );
-        else
-            hr = ( x_threading_impl )->XTaskQueueGetCurrentProcessTaskQueue( &monitor->queue ) ? S_OK : E_FAIL;
+        hr = nexus::CopyPrivateQueue( x_threading_impl, queue, &monitor->queue );
         /* A private composite shares dispatch ports, not cancellation state.
          * Close can wake/cancel a long delayed poll without terminating any
          * title-owned work or requiring its minimum interval to expire. */
@@ -396,7 +420,10 @@ static HRESULT installation_create( const char *identifier, UINT32 count, XPacka
         if ( SUCCEEDED( hr ) )
             hr = ( x_threading_impl )->XTaskQueueGetPort( monitor->queue, XTaskQueuePort::Completion, &completion );
         if ( SUCCEEDED( hr ) )
+        {
+            nexus::PrivateQueueAllocation scope;
             hr = ( x_threading_impl )->XTaskQueueCreateComposite( work, completion, &monitor->poll_queue );
+        }
     }
     if ( FAILED( hr ) )
     {
@@ -410,6 +437,18 @@ static HRESULT installation_create( const char *identifier, UINT32 count, XPacka
     *out = ( XPackageInstallationMonitorHandle )monitor;
     installation_schedule( monitor );
     return S_OK;
+}
+
+static HRESULT installation_create( const char *identifier, UINT32 count, XPackageChunkSelector *selectors,
+                                    UINT32 interval, XTaskQueueHandle queue, XPackageInstallationMonitorHandle *out,
+                                    bool require_complete = false )
+{
+    if ( !out ) return E_INVALIDARG;
+    *out = nullptr;
+    installation_monitor *monitor;
+    HRESULT hr = installation_prepare( identifier, count, selectors, interval, &monitor );
+    if ( FAILED( hr ) ) return hr;
+    return installation_start( monitor, queue, out, require_complete );
 }
 
 static void installation_close( XPackageInstallationMonitorHandle handle )
@@ -429,12 +468,20 @@ static void installation_close( XPackageInstallationMonitorHandle handle )
     for ( ;; )
     {
         for ( registration = installation_registrations; registration; registration = registration->next )
-            if ( registration->monitor == monitor ) break;
+            if ( registration->monitor == monitor )
+            {
+                registration->removed = TRUE;
+                if ( !registration->running || registration->thread != GetCurrentThreadId() ) break;
+            }
         if ( !registration ) break;
-        registration->removed = TRUE;
-        installation_retire( registration ); /* registry reference becomes local */
-        while ( registration->running && registration->thread != GetCurrentThreadId() )
+        /* A running callback owns its registry entry until it returns. Keep
+         * the token visible to concurrent Unregister and re-scan after wake. */
+        if ( registration->running )
+        {
             SleepConditionVariableSRW( &installation_changed, &installation_lock, INFINITE, 0 );
+            continue;
+        }
+        installation_retire( registration ); /* registry reference becomes local */
         ReleaseSRWLockExclusive( &installation_lock );
         installation_registration_release( registration );
         AcquireSRWLockExclusive( &installation_lock );
