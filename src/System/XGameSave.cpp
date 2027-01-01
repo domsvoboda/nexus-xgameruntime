@@ -23,6 +23,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include "XGameSave.h"
+#include "Threading/AsyncIdentity.h"
+#include "Threading/SizedResult.h"
 #include "GameSave/Transport.h"
 #include "User/XUser.h"
 #include "GameSave/LockConflictDialog.h"
@@ -74,6 +76,30 @@ static void SaveStatus( const char *format, ... )
 #define E_GS_NO_SERVICE_CONFIGURATION ( ( HRESULT )0x80830009 )
 #define E_GS_CONTAINER_NOT_IN_SYNC ( ( HRESULT )0x8083000A )
 #define E_GS_UPDATE_TOO_BIG ( ( HRESULT )0x80830005 )
+#define E_GS_PROVIDER_MISMATCH ( ( HRESULT )0x8083000F )
+
+/* A title chooses either connected-storage XGameSave or the file-based
+ * XGameSaveFiles provider for the life of the process. Windows records that
+ * choice at the first attempted call, even when the call later fails, and the
+ * opposite family then reports E_GS_PROVIDER_MISMATCH. */
+enum save_provider_mode
+{
+    SAVE_PROVIDER_NONE,
+    SAVE_PROVIDER_CONNECTED,
+    SAVE_PROVIDER_FILES,
+};
+static SRWLOCK save_provider_lock = SRWLOCK_INIT;
+static unsigned save_provider_mode = SAVE_PROVIDER_NONE;
+
+static HRESULT save_provider_select( unsigned mode )
+{
+    HRESULT result;
+    AcquireSRWLockExclusive( &save_provider_lock );
+    if ( !save_provider_mode ) save_provider_mode = mode;
+    result = save_provider_mode == mode ? S_OK : E_GS_PROVIDER_MISMATCH;
+    ReleaseSRWLockExclusive( &save_provider_lock );
+    return result;
+}
 
 #define SAVE_QUOTA ( 256 * 1024 * 1024 )
 /* Bounded process-lifetime session cache. A title normally needs one SCID per
@@ -141,9 +167,8 @@ struct XGameSaveProvider
     HMODULE module_pin;
     BOOL upload_stopping;
     struct save_upload *uploads;
-    /* A managed session survives its logical provider handle. One canonical
-     * session per pinned user object + save root + SCID keeps a single worker
-     * and a single remote-auth state for the process lifetime. */
+    /* A managed session survives its logical provider handle. A refreshed
+     * handle for the same published account must not start another worker. */
     struct XGameSaveProvider *next;
     BOOL managed;
     /* Only ordinary configured AUTO blob providers get the warm baseline,
@@ -153,6 +178,7 @@ struct XGameSaveProvider
     volatile LONG needs_reconcile;
     UINT32 logical_refs;
     UINT64 xuid;
+    UINT64 account_epoch;
     DWORD init_thread;
     WCHAR canonical_root[4096];
     volatile LONG refs;
@@ -2355,7 +2381,11 @@ static HRESULT save_session_open( XGameSaveProvider *candidate, BOOL *created, B
         for ( entry = save_sessions; entry; entry = entry->next )
         {
             count++;
-            if ( entry->user == candidate->user && entry->xuid == candidate->xuid && entry->scid &&
+            /* The epoch changes with either account, the sign-in transport,
+             * offline transitions and A -> B -> A. Never join on XUID alone. */
+            if ( ( entry->user == candidate->user ||
+                   ( candidate->account_epoch && entry->account_epoch == candidate->account_epoch ) ) &&
+                 entry->transport == candidate->transport && entry->xuid == candidate->xuid && entry->scid &&
                  !strcmp( entry->scid, candidate->scid ) &&
                  !wcscmp( entry->canonical_root, candidate->canonical_root ) )
                 break;
@@ -2476,7 +2506,10 @@ static HRESULT initialize_provider( XUserHandle user, const char *configurationI
     XUserHandle duplicated = NULL;
     BOOL created = FALSE, reentrant = FALSE;
     HRESULT hr;
-    if ( !user || !configurationId || !out ) return E_INVALIDARG;
+    if ( !out ) return E_INVALIDARG;
+    *out = nullptr;
+    if ( !user ) return HRESULT_FROM_WIN32( ERROR_NO_SUCH_LOGON_SESSION );
+    if ( !configurationId ) return E_INVALIDARG;
     const bool disabled = save_sync_disabled();
     const BOOL cloud = !disabled && GetSavePackageFamilyName() != NULL;
     const BOOL managed = cloud && sync_mode() == SYNC_AUTO;
@@ -2488,6 +2521,7 @@ static HRESULT initialize_provider( XUserHandle user, const char *configurationI
         return E_OUTOFMEMORY;
     }
 
+    candidate->account_epoch = user->accountEpoch;
     candidate->cloud = cloud;
     if ( disabled )
     {
@@ -2874,7 +2908,8 @@ static HRESULT enumerate_containers( struct XGameSaveProvider *provider, const c
                                      void *context, XGameSaveContainerInfoCallback *callback )
 {
     struct info_context ctx = { prefix, exact, context, callback, FALSE };
-    if ( !provider || !callback ) return E_INVALIDARG;
+    if ( !provider ) return E_GAMERUNTIME_INVALID_HANDLE;
+    if ( !callback ) return E_INVALIDARG;
     EnterCriticalSection( &provider->cs );
     HRESULT hr = enumerate_local( provider, info_callback, &ctx );
     LeaveCriticalSection( &provider->cs );
@@ -2887,7 +2922,8 @@ static HRESULT enumerate_blobs( struct XGameSaveContainer *container, const char
     struct container_state state;
     HRESULT hr;
 
-    if ( !container || !callback ) return E_INVALIDARG;
+    if ( !container ) return E_GAMERUNTIME_INVALID_HANDLE;
+    if ( !callback ) return E_INVALIDARG;
     EnterCriticalSection( &container->provider->cs );
     if ( SUCCEEDED( hr = load_state( container->provider, container->name, &state ) ) )
     {
@@ -3215,6 +3251,11 @@ static HRESULT WINAPI save_async_provider( XAsyncOp op, const XAsyncProviderData
             size = sizeof( XGameSaveProviderHandle );
             break;
         case ASYNC_QUOTA:
+            if ( !ctx->provider )
+            {
+                hr = E_GAMERUNTIME_INVALID_HANDLE;
+                break;
+            }
             EnterCriticalSection( &ctx->provider->cs );
             ctx->quota = remaining_quota( ctx->provider );
             LeaveCriticalSection( &ctx->provider->cs );
@@ -3309,6 +3350,10 @@ static HRESULT begin_save_async( save_async *context, XAsyncBlock *async, const 
 static HRESULT get_save_result( XAsyncBlock *async, async_kind kind, SIZE_T size, void *buffer )
 {
     if ( !async ) return E_INVALIDARG;
+    // A blank block has zero status, not proof of a successful save. Check
+    // even payload-free completions against their original operation.
+    HRESULT status = nexus::GetAsyncStatusForIdentity( async, &saveOperationIdentities[kind] );
+    if ( FAILED( status ) ) return status;
     IXThreadingImpl *threading = nullptr;
     auto hr =
         QueryApiImpl( CLSID_XThreadingImpl, __uuidof( IXThreadingImpl ), reinterpret_cast<void **>( &threading ) );
@@ -3321,7 +3366,8 @@ static HRESULT get_save_result( XAsyncBlock *async, async_kind kind, SIZE_T size
 HRESULT WINAPI XGameSaveImpl::XGameSaveInitializeProvider( XUserHandle requestingUser, const char *configurationId,
                                                            BOOLEAN syncOnDemand, XGameSaveProviderHandle *provider )
 {
-
+    HRESULT mode = save_provider_select( SAVE_PROVIDER_CONNECTED );
+    if ( FAILED( mode ) ) return mode;
     return initialize_provider( requestingUser, configurationId, provider );
 }
 
@@ -3331,7 +3377,8 @@ HRESULT WINAPI XGameSaveImpl::XGameSaveInitializeProviderAsync( XUserHandle requ
     struct save_async *ctx;
     HRESULT hr;
 
-    if ( !requestingUser || !configurationId ) return E_INVALIDARG;
+    if ( FAILED( hr = save_provider_select( SAVE_PROVIDER_CONNECTED ) ) ) return hr;
+    if ( !async || !configurationId ) return E_INVALIDARG;
     if ( !( ctx = static_cast<std::remove_reference_t<decltype( ctx )>>( calloc( 1, sizeof( *ctx ) ) ) ) )
         return E_OUTOFMEMORY;
     ctx->kind = ASYNC_INITIALIZE;
@@ -3341,8 +3388,7 @@ HRESULT WINAPI XGameSaveImpl::XGameSaveInitializeProviderAsync( XUserHandle requ
         ReleaseSaveAsync( ctx );
         return E_OUTOFMEMORY;
     }
-    hr = x_user_impl->XUserDuplicateHandle( requestingUser, &ctx->user );
-    if ( FAILED( hr ) )
+    if ( requestingUser && FAILED( hr = x_user_impl->XUserDuplicateHandle( requestingUser, &ctx->user ) ) )
     {
         ReleaseSaveAsync( ctx );
         return hr;
@@ -3367,7 +3413,8 @@ void WINAPI XGameSaveImpl::XGameSaveCloseProvider( XGameSaveProviderHandle provi
 HRESULT WINAPI XGameSaveImpl::XGameSaveGetRemainingQuota( XGameSaveProviderHandle provider, INT64 *remainingQuota )
 {
 
-    if ( !provider || !remainingQuota ) return E_INVALIDARG;
+    if ( !remainingQuota ) return E_INVALIDARG;
+    if ( !provider ) return E_GAMERUNTIME_INVALID_HANDLE;
     EnterCriticalSection( &provider->cs );
     *remainingQuota = remaining_quota( provider );
     LeaveCriticalSection( &provider->cs );
@@ -3378,12 +3425,12 @@ HRESULT WINAPI XGameSaveImpl::XGameSaveGetRemainingQuotaAsync( XGameSaveProvider
 {
     struct save_async *ctx;
 
-    if ( !provider || !async ) return E_INVALIDARG;
+    if ( !async ) return E_INVALIDARG;
     if ( !( ctx = static_cast<std::remove_reference_t<decltype( ctx )>>( calloc( 1, sizeof( *ctx ) ) ) ) )
         return E_OUTOFMEMORY;
     ctx->kind = ASYNC_QUOTA;
     ctx->provider = provider;
-    provider_retain( provider );
+    if ( provider ) provider_retain( provider );
     return begin_save_async( ctx, async, "XGameSaveGetRemainingQuotaAsync" );
 }
 
@@ -3537,14 +3584,10 @@ HRESULT WINAPI XGameSaveImpl::XGameSaveReadBlobDataResult( XAsyncBlock *async, S
     ReadResultScope result( countOfBlobs );
     // A one-byte private result keeps the empty read context until GetResult.
     // It is not a blob and must never require a dummy buffer from the title.
-    IXThreadingImpl *threading = nullptr;
-    auto hr =
-        QueryApiImpl( CLSID_XThreadingImpl, __uuidof( IXThreadingImpl ), reinterpret_cast<void **>( &threading ) );
-    if ( FAILED( hr ) ) return hr;
     SIZE_T required = 0;
-    hr = threading->XAsyncGetResultSize( async, &required );
-    threading->Release();
+    auto hr = nexus::GetAsyncResultSizeForIdentity( async, &saveOperationIdentities[ASYNC_READ], &required );
     if ( FAILED( hr ) ) return hr;
+    if ( required > 1 && blobsSize < required ) return HRESULT_FROM_WIN32( ERROR_INSUFFICIENT_BUFFER );
     BYTE empty = 0;
     return required == 1 ? get_save_result( async, ASYNC_READ, 1, &empty )
                          : get_save_result( async, ASYNC_READ, blobsSize, blobData );

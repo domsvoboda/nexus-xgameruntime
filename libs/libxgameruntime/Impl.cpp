@@ -87,13 +87,20 @@ CallApi(
     }
 }
 
-#define IMPL_CALL(ret, name, args, call_args)                                            \
+#define IMPL_CALL_CPP(ret, name, args, call_args)                                        \
     ret __stdcall name args                                                              \
     {                                                                                    \
         return CallApi<ret>([&] {                                                        \
             return QueryApiImpl<CONSUMED_INTERFACE>(CONSUMED_CLSID)->name call_args;     \
         });                                                                              \
     }
+
+/* Preserve the project's existing C++ entry points. GDK titles additionally
+ * link these two families by their C names (stdcall on 32-bit Windows). */
+#define IMPL_CALL_GDK(ret, name, args, call_args)                                       \
+    IMPL_CALL_CPP(ret, name, args, call_args)                                            \
+    namespace gdk { extern "C" ret WINAPI name args { return ::name call_args; } }
+#define IMPL_CALL IMPL_CALL_CPP
 
 // --- XThreadingImpl --- //
 #define CONSUMED_CLSID CLSID_XThreadingImpl
@@ -616,6 +623,8 @@ IMPL_CALL( HRESULT, XNetworkingQueryStatistics, (XNetworkingStatisticsType stati
 
 
 // --- XPackageImpl --- //
+#undef IMPL_CALL
+#define IMPL_CALL IMPL_CALL_GDK
 #define CONSUMED_CLSID CLSID_XPackageImpl
 
 // --- IXPackageImpl --- //
@@ -640,6 +649,12 @@ IMPL_CALL( HRESULT, XPackageEstimateDownloadSize, (const char *packageIdentifier
 IMPL_CALL( HRESULT, XPackageUninstallChunks, (const char *packageIdentifier, UINT32 selectorCount, XPackageChunkSelector selectors[]), (packageIdentifier, selectorCount, selectors) )
 IMPL_CALL( BOOLEAN, XPackageUnregisterPackageInstalled, (XTaskQueueRegistrationToken token, BOOLEAN wait), (token, wait) )
 IMPL_CALL( HRESULT, XPackageGetMountPathSize, (XPackageMountHandle mount, SIZE_T *pathSize), (mount, pathSize) )
+extern "C" HRESULT WINAPI XPackageMount( const char *identifier, XPackageMountHandle *mount )
+{
+    return CallApi<HRESULT>([&] {
+        return QueryApiImpl<IXPackageImpl*>( CLSID_XPackageImpl )->XPackageMountLegacy( identifier, mount );
+    });
+}
 IMPL_CALL( HRESULT, XPackageGetMountPath, (XPackageMountHandle mount, SIZE_T pathSize, char *path), (mount, pathSize, path) )
 IMPL_CALL( void, XPackageCloseMountHandle, (XPackageMountHandle mount), (mount) )
 IMPL_CALL( HRESULT, XPackageEnumeratePackages, (XPackageKind kind, XPackageEnumerationScope scope, void *context, XPackageEnumerationCallback *callback), (kind, scope, context, callback) )
@@ -667,7 +682,13 @@ IMPL_CALL( HRESULT, XPackageMountWithUiResult, (XAsyncBlock *async, XPackageMoun
 // --- IXPackageImpl4 --- //
 #define CONSUMED_INTERFACE IXPackageImpl4*
 
+#undef IMPL_CALL
+#define IMPL_CALL IMPL_CALL_CPP
 IMPL_CALL( HRESULT, XPackageGetKind, (const char *packageIdentifier, XPackageKind *kind), (packageIdentifier, kind) )
+extern "C" HRESULT WINAPI XPackageGetPackageKind( const char *identifier, XPackageKind *kind )
+{
+    return XPackageGetKind( identifier, kind );
+}
 
 #undef CONSUMED_INTERFACE
 
@@ -706,6 +727,8 @@ IMPL_CALL( HRESULT, XPersistentLocalStorageMountForPackage, (const char *package
 
 
 // --- XStoreImpl --- //
+#undef IMPL_CALL
+#define IMPL_CALL IMPL_CALL_GDK
 #define CONSUMED_CLSID CLSID_XStoreImpl
 
 // --- IXStoreImpl --- //
@@ -728,7 +751,7 @@ IMPL_CALL( BOOLEAN, XStoreProductsQueryHasMorePages, (const XStoreProductQueryHa
 IMPL_CALL( HRESULT, XStoreProductsQueryNextPageAsync, (const XStoreProductQueryHandle productQueryHandle, XAsyncBlock *async), (productQueryHandle, async) )
 IMPL_CALL( HRESULT, XStoreProductsQueryNextPageResult, (XAsyncBlock *async, XStoreProductQueryHandle *productQueryHandle), (async, productQueryHandle) )
 IMPL_CALL( void, XStoreCloseProductsQueryHandle, (XStoreProductQueryHandle productQueryHandle), (productQueryHandle) )
-IMPL_CALL( HRESULT, XStoreAcquireLicenseForPackageAsync, (const XStoreProductQueryHandle productQueryHandle, const char *packageIdentifier, XAsyncBlock *async), (productQueryHandle, packageIdentifier, async) )
+IMPL_CALL( HRESULT, XStoreAcquireLicenseForPackageAsync, (const XStoreContextHandle storeContextHandle, const char *packageIdentifier, XAsyncBlock *async), (storeContextHandle, packageIdentifier, async) )
 IMPL_CALL( HRESULT, XStoreAcquireLicenseForPackageResult, (XAsyncBlock *async, XStoreLicenseHandle *storeLicenseHandle), (async, storeLicenseHandle) )
 IMPL_CALL( BOOLEAN, XStoreIsLicenseValid, (const XStoreLicenseHandle storeLicenseHandle), (storeLicenseHandle) )
 IMPL_CALL( void, XStoreCloseLicenseHandle, (XStoreLicenseHandle storeLicenseHandle), (storeLicenseHandle) )
@@ -769,7 +792,25 @@ IMPL_CALL( HRESULT, XStoreDownloadAndInstallPackageUpdatesAsync, (const XStoreCo
 IMPL_CALL( HRESULT, XStoreDownloadAndInstallPackageUpdatesResult, (XAsyncBlock *async), (async) )
 IMPL_CALL( HRESULT, XStoreDownloadAndInstallPackagesAsync, (const XStoreContextHandle storeContextHandle, const char **storeIds, SIZE_T storeIdsCount, XAsyncBlock *async), (storeContextHandle, storeIds, storeIdsCount, async) )
 IMPL_CALL( HRESULT, XStoreDownloadAndInstallPackagesResultCount, (XAsyncBlock *async, UINT32 *count), (async, count) )
-IMPL_CALL( HRESULT, XStoreDownloadAndInstallPackagesResult, (XAsyncBlock *async, UINT32 count, char **packageIdentifiers), (async, count, packageIdentifiers) )
+IMPL_CALL( HRESULT, XStoreDownloadAndInstallPackagesResult, (XAsyncBlock *async, UINT32 count, XStorePackageIdentifier *packageIdentifiers), (async, count, packageIdentifiers) )
+/* The old C++ shim declared an array of pointers. Never reinterpret that
+ * memory as the GDK's contiguous [count][33] output buffer. */
+HRESULT WINAPI XStoreDownloadAndInstallPackagesResult( XAsyncBlock *async, UINT32 count, char **rows )
+{
+    UINT32 needed;
+    HRESULT hr = XStoreDownloadAndInstallPackagesResultCount( async, &needed );
+    if ( FAILED( hr ) ) return hr;
+    if ( count < needed ) return E_NOT_SUFFICIENT_BUFFER;
+    if ( needed && !rows ) return E_INVALIDARG;
+    for ( UINT32 i = 0; i < needed; ++i ) if ( !rows[i] ) return E_INVALIDARG;
+    if ( needed > SIZE_MAX / sizeof( XStorePackageIdentifier ) ) return E_OUTOFMEMORY;
+    std::unique_ptr<XStorePackageIdentifier[]> buffer( new ( std::nothrow ) XStorePackageIdentifier[needed] );
+    if ( !buffer ) return E_OUTOFMEMORY;
+    hr = XStoreDownloadAndInstallPackagesResult( async, needed, buffer.get() );
+    if ( SUCCEEDED( hr ) )
+        for ( UINT32 i = 0; i < needed; ++i ) memcpy( rows[i], buffer[i], sizeof( buffer[i] ) );
+    return hr;
+}
 IMPL_CALL( HRESULT, XStoreQueryPackageIdentifier, (const char *storeId, SIZE_T size, char *packageIdentifier), (storeId, size, packageIdentifier) )
 IMPL_CALL( HRESULT, XStoreRegisterGameLicenseChanged, (XStoreContextHandle storeContextHandle, XTaskQueueHandle queue, void *context, XStoreGameLicenseChangedCallback *callback, XTaskQueueRegistrationToken *token), (storeContextHandle, queue, context, callback, token) )
 IMPL_CALL( BOOLEAN, XStoreUnregisterGameLicenseChanged, (XStoreContextHandle storeContextHandle, XTaskQueueRegistrationToken token, BOOLEAN wait), (storeContextHandle, token, wait) )
@@ -827,6 +868,8 @@ IMPL_CALL( HRESULT, XStoreShowGiftingUIResult, (XAsyncBlock *async), (async) )
 
 
 // --- XSystemImpl --- //
+#undef IMPL_CALL
+#define IMPL_CALL IMPL_CALL_CPP
 #define CONSUMED_CLSID CLSID_XSystemImpl
 
 // --- IXSystemImpl --- //

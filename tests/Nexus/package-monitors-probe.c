@@ -151,11 +151,13 @@ static void manual(void)
     XTaskQueueRegistrationToken other;
     subscribe(&a);
     CHECK("initial-is-queued", !a.calls);
-    CHECK("no-work-needed-for-ready", !dispatch(q, XTaskQueuePort_Work, 0));
-    CHECK("initial-completion-port", dispatch(q, XTaskQueuePort_Completion, 1000));
+    /* A ready monitor needs no Work dispatch for initial delivery. */
+    get(&a, TRUE);
+    CHECK("no-work-needed-for-ready", !a.calls && dispatch(q, XTaskQueuePort_Completion, 0));
+    CHECK("initial-completion-port", a.calls == 1);
     CHECK("initial-ready-once", a.calls == 1 && a.complete);
     CHECK("no-duplicate", !dispatch(q, XTaskQueuePort_Completion, 0));
-    CHECK("unchanged-update", IXPackageImpl4_XPackageUpdateInstallationMonitor(package, a.monitor));
+    CHECK("unchanged-update", !IXPackageImpl4_XPackageUpdateInstallationMonitor(package, a.monitor));
     CHECK("unchanged-not-notified", !dispatch(q, XTaskQueuePort_Completion, 0));
     CHECK("null-callback", IXPackageImpl4_XPackageRegisterInstallationProgressChanged(package, a.monitor, &a, NULL, &other) == E_INVALIDARG && !other.token);
     CHECK("null-token", IXPackageImpl4_XPackageRegisterInstallationProgressChanged(package, a.monitor, &a, progress, NULL) == E_INVALIDARG);
@@ -219,6 +221,7 @@ static void races(void)
         {
             waiter = CreateThread(NULL, 0, i % 3 == 1 ? unregister_thread : close_thread, &state, 0, NULL);
             CHECK("wait-blocks-running", WaitForSingleObject(state.finished, 20) == WAIT_TIMEOUT);
+            CHECK("closing-still-pending", !IXPackageImpl4_XPackageUnregisterInstallationProgressChanged(package, state.monitor, state.token, FALSE));
         }
         SetEvent(state.release);
         CHECK("dispatch-done", WaitForSingleObject(runner, 3000) == WAIT_OBJECT_0);
@@ -242,20 +245,25 @@ static void updates(void)
     file(L"optional.bin", "synthetic");
     CHECK("poll-work", dispatch(q, XTaskQueuePort_Work, 2000));
     CHECK("real-change-event", dispatch(q, XTaskQueuePort_Completion, 1000) && state.calls == 2 && state.complete);
-    CHECK("completed-poll-stops", !dispatch(q, XTaskQueuePort_Work, 30));
+    CHECK("completed-poll-continues", dispatch(q, XTaskQueuePort_Work, 2000));
+    CHECK("completed-no-duplicate", !dispatch(q, XTaskQueuePort_Completion, 0) && state.calls == 2);
     remove_file(L"optional.bin");
     CHECK("refresh-missing", IXPackageImpl4_XPackageUpdateInstallationMonitor(package, state.monitor));
     CHECK("missing-not-success", dispatch(q, XTaskQueuePort_Completion, 1000) && state.calls == 3 && !state.complete);
     file(L"optional.bin", "synthetic");
     CHECK("explicit-refresh", IXPackageImpl4_XPackageUpdateInstallationMonitor(package, state.monitor));
     CHECK("ready-again", dispatch(q, XTaskQueuePort_Completion, 1000) && state.calls == 4 && state.complete);
+    remove_file(L"optional.bin");
+    CHECK("automatic-loss", dispatch(q, XTaskQueuePort_Work, 2000) && dispatch(q, XTaskQueuePort_Completion, 1000) && state.calls == 5 && !state.complete);
+    file(L"optional.bin", "synthetic");
+    CHECK("automatic-recovery", dispatch(q, XTaskQueuePort_Work, 2000) && dispatch(q, XTaskQueuePort_Completion, 1000) && state.calls == 6 && state.complete);
     close_monitor(&state);
     CHECK("closed-poll-drains", dispatch(q, XTaskQueuePort_Work, 2000));
     drain_completion(q);
     selector.type = XPackageChunkSelectorType_Tag; selector.tag = tag;
     CHECK("tag-create", IXPackageImpl4_XPackageCreateInstallationMonitor(package, identifier, 1, &selector, 10, q, &state.monitor) == S_OK);
     strcpy(tag, "xxxxx");
-    CHECK("tag-copy-refresh", IXPackageImpl4_XPackageUpdateInstallationMonitor(package, state.monitor));
+    CHECK("tag-copy-refresh", !IXPackageImpl4_XPackageUpdateInstallationMonitor(package, state.monitor));
     get(&state, TRUE); close_monitor(&state); drain_completion(q);
     selector.type = XPackageChunkSelectorType_Language; selector.language = "EN-us";
     CHECK("language-create", IXPackageImpl4_XPackageCreateInstallationMonitor(package, identifier, 1, &selector, 0, NULL, &state.monitor) == S_OK);

@@ -19,6 +19,8 @@ static BOOL fixture_find_next( HANDLE handle, WIN32_FIND_DATAW *entry )
 #include "../../src/System/XPackage.cpp"
 #undef FindNextFileW
 #include <xstore.h>
+#include "../../src/System/XStore.h"
+#include "../../src/System/Store/Results.h"
 
 static unsigned checks, failures, visits, expected;
 static BOOL stop_early, recurse;
@@ -183,6 +185,20 @@ static void helpers( void )
                                                             identifier ) == E_GAMEPACKAGE_NO_PACKAGE_IDENTIFIER &&
                                   !identifier[0] );
     CHECK( "reverse-invalid", xpackage_query_content_store( "bad", sizeof( identifier ), identifier ) == E_INVALIDARG );
+    CHECK( "reverse-uppercase-missing", xpackage_query_content_store( "ABCDEF99111122223333444444444444",
+            sizeof( identifier ), identifier ) == E_GAMEPACKAGE_NO_PACKAGE_IDENTIFIER && !identifier[0] );
+    CHECK( "reverse-nonhex", xpackage_query_content_store( "ABCGEF99111122223333444444444444",
+            sizeof( identifier ), identifier ) == E_INVALIDARG && !identifier[0] );
+    fixture( L"hex", "Nexus.Dlc.Hex", "D000000000AF", "Nexus.Base", "B00000000001", 0xabcdef, FALSE );
+    CHECK( "reverse-uppercase-installed", xpackage_query_content_store( "00ABCDEF111122223333444444444444",
+            sizeof( identifier ), identifier ) == S_OK && !strcmp( identifier, "D000000000AF" ) );
+    CHECK( "uppercase-installed-order", GetPackageInterface()->XPackageChangeChunkInstallOrder(
+        "00ABCDEF111122223333444444444444", 0, nullptr ) == S_OK );
+    CHECK( "uppercase-absent-order", GetPackageInterface()->XPackageChangeChunkInstallOrder(
+        "00ABCDEF111122223333444444444445", 0, nullptr ) == E_GAMEPACKAGE_NO_PACKAGE_IDENTIFIER );
+    content_join( folder, L"hex", path );
+    content_join( path, L"MicrosoftGame.Config", file );
+    CHECK( "withdraw-hex-registration", DeleteFileW( file ) );
     CHECK( "reverse-short", xpackage_query_content_store( "00000001111122223333444444444444", 12, identifier ) ==
                                 E_NOT_SUFFICIENT_BUFFER );
     fixture( L"ambiguous", "Nexus.Dlc.Duplicate", "D00000000001", "Nexus.Base", "B00000000001", 8, FALSE );
@@ -390,6 +406,16 @@ static void actual_runtime( const char *child, BOOL knownGame = TRUE )
     if ( !package ) return;
     if ( child )
     {
+        if ( !strcmp( child, "--chunks-current" ) )
+            for ( unsigned n : { 0u, 1u, 2u, 15u, 31u, 32u, 33u } )
+            {
+                memset( identifier, '!', sizeof( identifier ) );
+                HRESULT hr = package->XPackageGetCurrentProcessPackageIdentifier( n, identifier + 1 );
+                CHECK( "current-id-size", hr == ( !n || n == 32 ? E_NOT_SUFFICIENT_BUFFER : S_OK ) );
+                CHECK( "current-id-guard", identifier[0] == '!' && identifier[n + 1] == '!' );
+                if ( n && n < 32 ) CHECK( "current-id-no-partial", !identifier[1] );
+                if ( n == 33 ) CHECK( "current-id-full", !strcmp( identifier + 1, "00000009111122223333444444444444" ) );
+            }
         IXPackageImpl4 *latest = nullptr;
         CHECK( "runtime-current-kind-interface",
                package->QueryInterface( __uuidof( IXPackageImpl4 ), reinterpret_cast<void **>( &latest ) ) == S_OK &&
@@ -403,7 +429,7 @@ static void actual_runtime( const char *child, BOOL knownGame = TRUE )
             const auto kindResult = latest->XPackageGetKind( "00000009111122223333444444444444", &kind );
             printf( "KIND result=%08lx knownGame=%u kind=%u\n", kindResult, knownGame, static_cast<UINT32>( kind ) );
             CHECK( "runtime-current-kind-actual",
-                   kindResult == ( knownGame ? S_OK : E_GAMEPACKAGE_NO_PACKAGE_IDENTIFIER ) &&
+                   kindResult == ( knownGame ? S_OK : HRESULT_FROM_WIN32( ERROR_NOT_FOUND ) ) &&
                        ( !knownGame || kind == XPackageKind::Game ) );
             latest->Release();
         }
@@ -533,14 +559,21 @@ static void actual_runtime( const char *child, BOOL knownGame = TRUE )
         CHECK( "runtime-store-package-value", !strcmp( identifier + 1, "00000001111122223333444444444444" ) );
         CHECK( "runtime-store-buffer-guards", identifier[0] == '!' && identifier[34] == '!' );
         CHECK( "runtime-store-package-unknown",
-               ( store )->XStoreQueryPackageIdentifier( "D00000000099", 33, identifier + 1 ) == E_INVALIDARG &&
+               ( store )->XStoreQueryPackageIdentifier( "D00000000099", 33, identifier + 1 ) == E_GAMEPACKAGE_NO_PACKAGE_IDENTIFIER &&
                    !identifier[1] );
         CHECK( "runtime-store-package-short", ( store )->XStoreQueryPackageIdentifier(
                                                   "D00000000001", 32, identifier + 1 ) == E_NOT_SUFFICIENT_BUFFER );
         CHECK( "runtime-store-package-null",
                ( store )->XStoreQueryPackageIdentifier( NULL, 33, identifier + 1 ) == E_INVALIDARG );
         CHECK( "runtime-store-current-not-installed",
-               ( store )->XStoreQueryPackageIdentifier( "B00000000001", 33, identifier + 1 ) == E_INVALIDARG );
+               ( store )->XStoreQueryPackageIdentifier( "B00000000001", 33, identifier + 1 ) == E_GAMEPACKAGE_NO_PACKAGE_IDENTIFIER );
+        const auto invalidRoots = std::wstring( folder ) + L';';
+        CHECK( "runtime-store-invalid-roots-set", SetEnvironmentVariableW( L"XODUS_CONTENT_ROOTS", invalidRoots.c_str() ) );
+        CHECK( "runtime-store-discovery-error", store->XStoreQueryPackageIdentifier(
+                   "D00000000001", 33, identifier + 1 ) == E_INVALIDARG && !identifier[1] );
+        CHECK( "runtime-store-valid-roots-restored", SetEnvironmentVariableW( L"XODUS_CONTENT_ROOTS", folder ) &&
+               store->XStoreQueryPackageIdentifier( "D00000000001", 33, identifier + 1 ) == S_OK &&
+               !strcmp( identifier + 1, "00000001111122223333444444444444" ) );
         ( store )->Release();
     }
 }
@@ -570,17 +603,20 @@ static const content_package *ui_fixture_package;
 static mount_fixture_license *ui_fixture_license;
 static HANDLE ui_worker_entered, ui_worker_continue;
 static LONG ui_verify_calls;
-static UINT64 ui_first_xuid, ui_next_xuid;
+static UINT64 ui_first_epoch, ui_next_epoch;
+static BOOL ui_fixture_failure;
 
-static HRESULT ui_fixture_verify( UINT64 *xuid )
+static HRESULT ui_fixture_verify( UINT64 *epoch )
 {
-    *xuid = InterlockedIncrement( &ui_verify_calls ) == 1 ? ui_first_xuid : ui_next_xuid;
-    return *xuid ? S_OK : E_ACCESSDENIED;
+    *epoch = InterlockedIncrement( &ui_verify_calls ) <= 2 ? ui_first_epoch : ui_next_epoch;
+    return *epoch ? S_OK : E_ACCESSDENIED;
 }
 
-static HRESULT ui_fixture_mount( const char *identifier, XPackageMountHandle *out )
+static HRESULT ui_fixture_mount( const char *identifier, XPackageMountHandle *out, UINT64 epoch )
 {
+    if ( epoch != ui_first_epoch ) return E_INVALIDARG;
     if ( strcmp( identifier, ui_fixture_package->identifier ) ) return E_INVALIDARG;
+    if ( ui_fixture_failure ) return E_FAIL;
     if ( ui_worker_entered )
     {
         SetEvent( ui_worker_entered );
@@ -603,7 +639,7 @@ static void CALLBACK ui_fixture_callback( XAsyncBlock *async )
     auto completion = static_cast<ui_fixture_completion *>( async->context );
     ++completion->calls;
     if ( completion->revoke_before_result ) ui_fixture_license->active = FALSE;
-    if ( completion->sign_out_before_result ) ui_next_xuid = 0;
+    if ( completion->sign_out_before_result ) ui_next_epoch = 0;
     completion->result = package_mount_ui_result( async, &completion->mount );
 }
 
@@ -634,10 +670,10 @@ static void test_mount_ui( const content_package &package )
         context->threading = threads;
         threads->AddRef();
         InterlockedIncrement( &context->refs ); /* Outstanding worker reference. */
-        context->xuid = 7;
+        context->account_epoch = 7;
         context->verify = ui_fixture_verify;
-        ui_verify_calls = 1;
-        ui_next_xuid = revoke ? 7 : 0;
+        ui_verify_calls = 2;
+        ui_next_epoch = revoke ? 7 : 0;
         const HRESULT created = package_mount_create( package, mount_fixture_right( license ), &context->mount );
         CHECK( "mount-ui-rejection-fixture-created", created == S_OK && context->mount );
         if ( SUCCEEDED( created ) && context->mount )
@@ -660,7 +696,7 @@ static void test_mount_ui( const content_package &package )
     }
     ui_fixture_package = &package;
     enum scenario { success, switched_user, no_identity, cancel_early, cancel_running,
-                    no_runtime_user, no_license, revoked, signed_out, scenario_count };
+                    no_runtime_user, no_license, revoked, signed_out, current_error, stale_error, scenario_count };
     for ( unsigned mode = 0; mode < scenario_count; ++mode )
     {
         /* The fixture supplies a signed-in identity, not an age group. Rights
@@ -669,8 +705,9 @@ static void test_mount_ui( const content_package &package )
         license.active = mode != no_license;
         ui_fixture_license = &license;
         ui_verify_calls = 0;
-        ui_first_xuid = mode == no_identity ? 0 : 7;
-        ui_next_xuid = mode == switched_user ? 8 : 7;
+        ui_first_epoch = mode == no_identity ? 0 : 7;
+        ui_next_epoch = mode == switched_user || mode == stale_error ? 8 : 7;
+        ui_fixture_failure = mode == current_error || mode == stale_error;
         ui_worker_entered = mode == cancel_running ? CreateEventW( NULL, TRUE, FALSE, NULL ) : NULL;
         ui_worker_continue = mode == cancel_running ? CreateEventW( NULL, TRUE, FALSE, NULL ) : NULL;
         ui_fixture_completion completion;
@@ -722,6 +759,7 @@ static void test_mount_ui( const content_package &package )
             else
             {
                 const HRESULT expected = mode == no_runtime_user ? E_GAMEUSER_USER_NOT_FOUND :
+                                         mode == current_error ? E_FAIL :
                                          mode == cancel_early || mode == cancel_running ? E_ABORT : E_ACCESSDENIED;
                 const bool owns_right = mode == switched_user || mode == cancel_running ||
                                         mode == no_license || mode == revoked || mode == signed_out;
@@ -971,6 +1009,59 @@ static void test_mount_exclude()
         plan.destinations.count( L"Data\\keep.pak" ) );
     CHECK( "exclude-excluded-files", !plan.destinations.count( L"Data\\beta.dat" ) &&
         !plan.destinations.count( L"Data\\skip_one.pak" ) );
+    // The game can ask for readiness using the ID it got from discovery,
+    // without first mounting, acquiring a license or downloading anything.
+    char id[33]{};
+    CHECK( "exclude-discovered", content_query_identifier( "D0000000000B", sizeof( id ), id ) == S_OK &&
+           !strcmp( id, package.identifier ) );
+    auto api = GetPackageInterface();
+    XPackageChunkAvailability av{};
+    XPackageChunkSelector selector{};
+    selector.type = XPackageChunkSelectorType::Chunk;
+    selector.chunkId = 1000;
+    CHECK( "source-only-dlc-not-deployed", api->XPackageFindChunkAvailability( id, 1, &selector, &av ) == S_OK &&
+           av == XPackageChunkAvailability::Unavailable );
+    write_text( layout, "<Package><Chunk Id='1000'>"
+        "<FileGroup SourcePath='SRC' Include='*.dat' Exclude='beta.dat' DestinationPath='\\SRC'/>"
+        "<FileGroup SourcePath='SRC' Include='Content/*.pak' Exclude='Content/skip_*.pak' DestinationPath='\\SRC'/>"
+        "</Chunk></Package>" );
+    CHECK( "exclude-ready", api->XPackageFindChunkAvailability( id, 1, &selector, &av ) == S_OK &&
+           av == XPackageChunkAvailability::Ready );
+    CHECK( "exclude-explicit-root-separator", SetEnvironmentVariableW( L"XODUS_CONTENT_ROOTS", ( std::wstring( root ) + L"\\" ).c_str() ) &&
+           api->XPackageFindChunkAvailability( id, 1, &selector, &av ) == S_OK && av == XPackageChunkAvailability::Ready );
+    CHECK( "exclude-restore-roots", SetEnvironmentVariableW( L"XODUS_CONTENT_ROOTS", folder ) );
+    content_join( src, L"linked.dat", file );
+    CHECK( "exclude-link-created", CreateSymbolicLinkW( file, layout, SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE ) );
+    CHECK( "exclude-linked-payload-not-ready", api->XPackageFindChunkAvailability( id, 1, &selector, &av ) == S_OK &&
+           av == XPackageChunkAvailability::Unavailable );
+    package_mount_plan unsafe;
+    CHECK( "exclude-linked-payload-not-mounted", package_mount_read_plan( package, unsafe ) == E_ACCESSDENIED );
+    CHECK( "exclude-link-removed", DeleteFileW( file ) );
+    content_join( src, L"beta.dat", file );
+    CHECK( "exclude-link-replace", DeleteFileW( file ) &&
+           CreateSymbolicLinkW( file, layout, SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE ) );
+    package_mount_plan filtered;
+    CHECK( "exclude-linked-leaf-inert", content_load( root, &package ) &&
+           api->XPackageFindChunkAvailability( id, 1, &selector, &av ) == S_OK && av == XPackageChunkAvailability::Ready );
+    CHECK( "exclude-linked-leaf-not-projected", package_mount_read_plan( package, filtered ) == S_OK &&
+           filtered.files.size() == 2 && filtered.bytes == 9 && !filtered.destinations.count( L"SRC\\beta.dat" ) );
+    XPackageInstallationMonitorHandle monitor{};
+    CHECK( "exclude-monitor", api->XPackageCreateInstallationMonitor( id, 0, nullptr, 100, nullptr, &monitor ) == S_OK && monitor );
+    if ( monitor )
+    {
+        XPackageInstallationProgress progress{};
+        api->XPackageGetInstallationProgress( monitor, &progress );
+        CHECK( "exclude-byte-total", progress.completed && progress.installedBytes == 9 && progress.totalBytes == plan.bytes );
+        api->XPackageCloseInstallationMonitorHandle( monitor );
+    }
+    UINT64 remaining = 17;
+    CHECK( "exclude-no-download", api->XPackageEstimateDownloadSize( id, 0, nullptr, &remaining, nullptr ) == S_OK && !remaining );
+    selector.chunkId = 1001;
+    CHECK( "exclude-unknown-chunk", api->XPackageFindChunkAvailability( id, 1, &selector, &av ) == S_OK &&
+           av == XPackageChunkAvailability::Unavailable );
+    CHECK( "exclude-remove-ignored-link", DeleteFileW( file ) );
+    write_text( file, "beta" );
+    write_text( layout, excluded );
     content_join( folder, L"mount-exclude-workspace", workspace );
     CHECK( "exclude-workspace", CreateDirectoryW( workspace, NULL ) &&
         SetEnvironmentVariableW( L"XODUS_MOUNT_ROOT", workspace ) );
@@ -997,6 +1088,13 @@ static void test_mount_exclude()
     }
     CHECK( "exclude-workspace-cleared", SetEnvironmentVariableW( L"XODUS_MOUNT_ROOT", NULL ) );
     CHECK( "exclude-workspace-empty", RemoveDirectoryW( workspace ) );
+    content_join( content, L"keep.pak", file );
+    CHECK( "exclude-remove-included-fixture", DeleteFileW( file ) );
+    char missing[33]{};
+    CHECK( "exclude-only-excluded-remains", FAILED( content_query_identifier( "D0000000000B", sizeof( missing ), missing ) ) && !missing[0] );
+    CHECK( "exclude-no-stale-ready", FAILED( api->XPackageFindChunkAvailability( id, 0, nullptr, &av ) ) &&
+           av == XPackageChunkAvailability::Unavailable );
+    write_text( file, "keep" );
     /* The optional attribute can be emitted with an empty value; that means
      * no exclusions, exactly like an absent attribute. */
     write_text( layout, "<Package><Chunk><FileGroup SourcePath=\"SRC\" Include=\"*.dat\" Exclude=\"\" DestinationPath=\"\\Data\"/>"
@@ -1232,6 +1330,10 @@ static void test_deployed_host_source()
     write_text( file, "synthetic unc destination payload" );
     content_join( root, L"note.txt", file );
     write_text( file, "synthetic slash-root payload" );
+    // The parent is a build coordinate, never a fallback for the packaged DAT.
+    content_join( folder, L"content.dat", file );
+    write_text( file, "outside" );
+    content_join( root, L"content.dat", file );
     content_join( root, L"layout_00000061-1111-2222-3333-444444444444.xml", layout );
     snprintf( mapping, sizeof( mapping ),
               "<Package><Chunk Id=\"1000\">"
@@ -1239,9 +1341,12 @@ static void test_deployed_host_source()
               "<FileGroup SourcePath=\"%s\" Include=\"*.pak\" DestinationPath=\"\\Content\"/>"
               "<FileGroup SourcePath=\"%s\" Include=\"*.dat\" DestinationPath=\"/Data\"/>"
               "<FileGroup SourcePath=\"%s\" Include=\"note.txt\" DestinationPath=\"/\"/>"
+              "<FileGroup SourcePath=\"..\" Include=\"content.dat\" DestinationPath=\"\\\"/>"
               "</Chunk></Package>",
               drive_forward, drive_backslash, unc_source, drive_forward );
     write_text( layout, mapping );
+    CHECK( "parent-never-fallback", !content_load( root, &package ) );
+    write_text( file, "inside" );
     SetEnvironmentVariableW( L"XODUS_CONTENT_ROOTS", root );
     BOOL loaded = content_load( root, &package ) && package.content;
     CHECK( "host-source-content-loaded", loaded );
@@ -1281,7 +1386,7 @@ static void test_deployed_host_source()
 #undef HOST_ENUMERATE
     CHECK( "host-source-chunk-resolve",
            api->XPackageChangeChunkInstallOrder( "00000061111122223333444444444444", 0, NULL ) == S_OK );
-    BOOL planned = package_mount_read_plan( package, plan ) == S_OK && plan.groups == 4 && plan.files.size() == 4;
+    BOOL planned = package_mount_read_plan( package, plan ) == S_OK && plan.groups == 5 && plan.files.size() == 5;
     CHECK( "host-source-mount-plan", planned && plan.destinations.count( L"Content\\re_dlc_000.pak" ) &&
                                          plan.destinations.count( L"Data\\extra.dat" ) &&
                                          plan.destinations.count( L"MicrosoftGame.config" ) &&
@@ -1315,10 +1420,19 @@ static void test_deployed_host_source()
         CHECK( "host-source-mount-payload",
                path_ok && mount_fixture_bytes( std::wstring( view ) + L"\\Content\\re_dlc_000.pak",
                                                "synthetic re2 dlc pak, not game bits" ) );
+        CHECK( "parent-source-read", path_ok && mount_fixture_bytes( std::wstring( view ) + L"\\content.dat", "inside" ) );
         api->XPackageCloseMountHandle( mount );
     }
     CHECK( "host-source-workspace-cleared", SetEnvironmentVariableW( L"XODUS_MOUNT_ROOT", NULL ) );
     CHECK( "host-source-workspace-empty", RemoveDirectoryW( workspace ) );
+    for ( auto bad : { R"(SourcePath="..")", R"(SourcePath=".." DestinationPath="")",
+                       R"(SourcePath=".." DestinationPath="..")", R"(SourcePath=".." DestinationPath="a\..")",
+                       R"(SourcePath=".." DestinationPath="C:\")", R"(SourcePath="..\" DestinationPath="\")" } )
+    {
+        write_text( layout, ( std::string( "<Package><Chunk><FileGroup " ) + bad +
+                              " Include=\"content.dat\"/></Chunk></Package>" ).c_str() );
+        CHECK( "parent-needs-safe-destination", !content_load( root, &package ) );
+    }
     /* A host source with no usable destination cannot guess the package root. */
     write_text( layout, "<Package><Chunk><FileGroup SourcePath=\"D:/titles/RE237/source\" Include=\"*.pak\"/>"
                         "</Chunk></Package>" );
@@ -1379,7 +1493,7 @@ static void test_deployed_host_source()
     CHECK( "host-source-invalid-include-rejected", !content_load( root, &package ) );
     write_text( layout, "<Package><Chunk><FileGroup SourcePath=\"D:/titles/source\" Include=\"*.pak\""
                         " Exclude=\"../escape\" DestinationPath=\"\\Content\"/></Chunk></Package>" );
-    CHECK( "host-source-invalid-exclude-rejected", content_load( root, &package ) &&
+    CHECK( "host-source-invalid-exclude-rejected", !content_load( root, &package ) &&
                                                       package_mount_read_plan( package, plan ) == E_INVALIDARG );
     content_join( root, L"Linked", linked );
     CHECK( "host-source-reparse-link",
@@ -2028,6 +2142,324 @@ static void test_optional_registration_resources()
            SetEnvironmentVariableW( L"XODUS_MOUNT_ROOT", NULL ) && RemoveDirectoryW( workspace ) );
 }
 
+static void test_parent_contract()
+{
+    configure( main_config );
+    fixture( L"dependency", "Nexus.Content", "D0000000000C", "Nexus.Base", "B00000000001", 0x62, FALSE );
+    WCHAR root[MAX_PATH], file[MAX_PATH];
+    content_join( folder, L"dependency", root );
+    SetEnvironmentVariableW( L"XODUS_CONTENT_ROOTS", root );
+    content_package package{};
+    CHECK( "dependency-valid", content_load( root, &package ) && package.content );
+    content_join( root, L"appxmanifest.xml", file );
+    const std::string start = R"(<Package><Identity Name="Nexus.Content" Publisher="CN=Probe" Version="1.2.3.4"/><Dependencies>)";
+    const std::string parent = R"(<MainPackageDependency Name="Nexus.Base"/>)";
+    const std::string end = "</Dependencies></Package>";
+    for ( const auto &xml : { start + end, start + parent + parent + end,
+                             start + R"(<MainPackageDependency Name="Other"/>)" + end,
+                             start + parent + "</Dependencies><Applications/><Applications/></Package>" } )
+    {
+        write_text( file, xml.c_str() );
+        CHECK( "dependency-rejected", !content_load( root, &package ) );
+        enumerate( XPackageEnumerationScope::ThisOnly, 0, FALSE );
+    }
+    write_text( file, ( start + parent + end ).c_str() );
+    content_join( root, L"MicrosoftGame.Config", file );
+    const std::string game = R"(<Game><Identity Name="Nexus.Content" Publisher="CN=Probe" Version="1.2.3.4"/>)"
+                             "<StoreId>D0000000000C</StoreId><DesktopRegistration>" + parent +
+                             "</DesktopRegistration><AllowedProducts><AllowedProduct>B00000000001</AllowedProduct></AllowedProducts>";
+    for ( const char *exe : { "<ExecutableList/>", "<Executables/><Executables/>" } )
+    {
+        write_text( file, ( game + exe + "</Game>" ).c_str() );
+        CHECK( "dependency-not-executable", !content_load( root, &package ) );
+    }
+    SetEnvironmentVariableW( L"XODUS_CONTENT_ROOTS", nullptr );
+}
+
+static void test_root_capacity()
+{
+    configure( main_config );
+    std::wstring roots;
+    for ( unsigned n = 1; n <= 129; ++n )
+    {
+        WCHAR name[32];
+        char id[13];
+        swprintf( name, ARRAY_SIZE( name ), L"dlc%03u", n );
+        snprintf( id, sizeof( id ), "D%011u", n );
+        fixture( name, id, id, "Nexus.Base", "B00000000001", n, FALSE );
+        const auto path = std::wstring( folder ) + L"\\" + name;
+        for ( auto dir : { L"\\Data", L"\\Images", L"\\Text", L"\\Audio" } )
+            CHECK( "content-subdirectory", CreateDirectoryW( ( path + dir ).c_str(), nullptr ) );
+        if ( n > 1 ) roots += L';';
+        roots += path;
+        if ( n != 63 && n != 64 && n != 65 && n != 128 && n != 129 ) continue;
+        CHECK( "set-roots", SetEnvironmentVariableW( L"XODUS_CONTENT_ROOTS", roots.c_str() ) );
+        if ( n <= 128 ) enumerate( XPackageEnumerationScope::ThisOnly, n, FALSE );
+        else
+        {
+            visits = 0;
+            CHECK( "too-many-roots", enumerate_content_packages( XPackageEnumerationScope::ThisOnly, nullptr, visit ) == E_INVALIDARG && !visits );
+        }
+    }
+    for ( auto bad : { std::wstring( folder ) + L';', L"Z:\\" + std::wstring( 209, L'x' ) } )
+    {
+        visits = 0;
+        SetEnvironmentVariableW( L"XODUS_CONTENT_ROOTS", bad.c_str() );
+        CHECK( "invalid-root-list", enumerate_content_packages( XPackageEnumerationScope::ThisOnly, nullptr, visit ) == E_INVALIDARG && !visits );
+    }
+    SetEnvironmentVariableW( L"XODUS_CONTENT_ROOTS", nullptr );
+}
+
+/* Exercise the exact IXStoreImpl6 result slots with the real local XAsync
+ * runtime. The producer below only owns explicit fixture bytes. */
+static HRESULT WINAPI result_fixture( XAsyncOp op, const XAsyncProviderData *data )
+{
+    if ( op == XAsyncOp::GetResult ) memcpy( data->buffer, data->context, data->bufferSize );
+    if ( op == XAsyncOp::Cancel ) x_threading_impl->XAsyncComplete( data->async, E_ABORT, 0 );
+    return S_OK;
+}
+
+static void result_contract()
+{
+    auto api = static_cast<IXStoreImpl6 *>( GetStoreInterface() );
+    auto threads = x_threading_impl;
+    XTaskQueueHandle queue = nullptr;
+    CHECK( "results-queue", threads->XTaskQueueCreate( XTaskQueueDispatchMode::Manual, XTaskQueueDispatchMode::Manual, &queue ) == S_OK );
+    XAsyncBlock async{};
+    auto begin = [&]( const char *identity, void *data ) {
+        async = {};
+        async.queue = queue;
+        CHECK( "results-begin", threads->XAsyncBegin( &async, data, identity, "fixture", result_fixture ) == S_OK );
+    };
+    static_assert( sizeof( XStorePackageIdentifier ) == 33 && sizeof( XStorePackageUpdate ) == 34 );
+    UINT32 count = 77;
+    CHECK( "results-uninitialized", api->XStoreQueryGameAndDlcPackageUpdatesResultCount( &async, &count ) == E_INVALIDARG && !count );
+    CHECK( "results-null-selection", api->XStoreQueryPackageUpdatesAsync( nullptr, nullptr, 0, &async ) == E_INVALIDARG );
+    CHECK( "results-no-fake-start", api->XStoreDownloadAndInstallPackagesAsync( nullptr, nullptr, 0, &async ) == E_NOTIMPL &&
+           api->XStoreDownloadAndInstallPackagesResultCount( &async, &count ) == E_INVALIDARG );
+    XStorePackageIdentifier ids[2]{ "00000001111122223333444444444444", "00000002111122223333444444444444" };
+    struct { XStorePackageIdentifier rows[2]; char guard; } output{ {}, 'Q' };
+    begin( &store_result::install_packages, ids );
+    CHECK( "results-pending", api->XStoreDownloadAndInstallPackagesResultCount( &async, &count ) == E_PENDING );
+    threads->XAsyncComplete( &async, S_OK, sizeof( ids ) );
+    CHECK( "results-count", api->XStoreDownloadAndInstallPackagesResultCount( &async, &count ) == S_OK && count == 2 );
+    CHECK( "results-short", api->XStoreDownloadAndInstallPackagesResult( &async, 1, output.rows ) == E_NOT_SUFFICIENT_BUFFER && !output.rows[0][0] );
+    CHECK( "results-no-buffer", api->XStoreDownloadAndInstallPackagesResult( &async, 2, nullptr ) == E_INVALIDARG );
+    CHECK( "results-wrong-family", api->XStoreQueryPackageUpdatesResultCount( &async, &count ) == E_INVALIDARG );
+    CHECK( "results-stride", api->XStoreDownloadAndInstallPackagesResult( &async, 2, output.rows ) == S_OK &&
+           !memcmp( output.rows, ids, sizeof( ids ) ) && output.guard == 'Q' );
+    CHECK( "results-consumed", api->XStoreDownloadAndInstallPackagesResultCount( &async, &count ) == E_ILLEGAL_METHOD_CALL &&
+           api->XStoreDownloadAndInstallPackagesResult( &async, 2, output.rows ) == E_ILLEGAL_METHOD_CALL );
+    XStorePackageUpdate update{ "00000002111122223333444444444444", TRUE }, returned{};
+    begin( &store_result::selected_updates, &update );
+    threads->XAsyncComplete( &async, S_OK, sizeof( update ) );
+    CHECK( "results-update", api->XStoreQueryPackageUpdatesResultCount( &async, &count ) == S_OK && count == 1 &&
+           api->XStoreQueryPackageUpdatesResult( &async, count, &returned ) == S_OK && !memcmp( &update, &returned, sizeof( update ) ) );
+    begin( &store_result::selected_updates, nullptr );
+    threads->XAsyncComplete( &async, S_OK, 0 );
+    CHECK( "results-empty", api->XStoreQueryPackageUpdatesResultCount( &async, &count ) == S_OK && !count &&
+           api->XStoreQueryPackageUpdatesResult( &async, 0, nullptr ) == S_OK );
+    CHECK( "results-empty-wrong", api->XStoreQueryGameAndDlcPackageUpdatesResult( &async, 0, nullptr ) == E_INVALIDARG &&
+           api->XStoreShowPurchaseUIResult( &async ) == E_INVALIDARG && api->XStoreShowGiftingUIResult( &async ) == E_INVALIDARG &&
+           api->XStoreShowRedeemTokenUIResult( &async ) == E_INVALIDARG && api->XStoreShowProductPageUIResult( &async ) == E_INVALIDARG &&
+           api->XStoreShowAssociatedProductsUIResult( &async ) == E_INVALIDARG && api->XStoreDownloadPackageUpdatesResult( &async ) == E_INVALIDARG &&
+           api->XStoreDownloadAndInstallPackageUpdatesResult( &async ) == E_INVALIDARG );
+    XPackageInstallationMonitorHandle monitor = nullptr;
+    CHECK( "results-empty-wrong-package", GetPackageInterface()->XPackageInstallChunksResult( &async, &monitor ) == E_INVALIDARG && !monitor );
+    begin( &store_result::purchase, nullptr );
+    threads->XAsyncCancel( &async );
+    CHECK( "results-cancel", api->XStoreShowPurchaseUIResult( &async ) == E_ABORT );
+    begin( &store_result::install_updates, nullptr );
+    threads->XAsyncComplete( &async, E_ACCESSDENIED, 0 );
+    CHECK( "results-denied", api->XStoreDownloadAndInstallPackageUpdatesResult( &async ) == E_ACCESSDENIED );
+    XStoreConsumableResult quantity{ 15 }, copy{};
+    begin( &store_result::balance, &quantity );
+    threads->XAsyncComplete( &async, S_OK, sizeof( quantity ) );
+    CHECK( "results-balance", api->XStoreReportConsumableFulfillmentResult( &async, &copy ) == E_INVALIDARG &&
+           api->XStoreQueryConsumableBalanceRemainingResult( &async, &copy ) == S_OK && copy.quantity == 15 );
+    begin( &store_result::fulfillment, nullptr );
+    threads->XAsyncComplete( &async, S_OK, 0 );
+    CHECK( "results-no-quantity", api->XStoreReportConsumableFulfillmentResult( &async, &copy ) == E_UNEXPECTED );
+    XStoreRateAndReviewResult rating{ TRUE }, read{};
+    begin( &store_result::review, &rating );
+    threads->XAsyncComplete( &async, S_OK, sizeof( rating ) );
+    CHECK( "results-review", api->XStoreShowRateAndReviewUIResult( &async, &read ) == S_OK && read.wasUpdated );
+    threads->XTaskQueueCloseHandle( queue );
+}
+
+static BOOLEAN WINAPI feature_visit( void *arg, const XPackageFeature *feature )
+{
+    auto &seen = *static_cast<unsigned *>( arg );
+    if ( !seen++ )
+        CHECK( "feature-recipe", !strcmp( feature->id, "Extra" ) && !strcmp( feature->displayName, "Extra & more" ) &&
+               !strcmp( feature->tags, "Map;Bonus" ) && !feature->hidden && feature->storeIdCount == 2 &&
+               !strcmp( feature->storeIds[0], "D00000000002" ) && !strcmp( feature->storeIds[1], "D00000000003" ) );
+    else CHECK( "feature-hidden", feature->hidden && !strcmp( feature->id, "Secret" ) && !feature->storeIds && !feature->storeIdCount );
+    return !stop_early;
+}
+
+static void delivery_contract()
+{
+    configure( main_config );
+    SetEnvironmentVariableW( L"XODUS_CONTENT_ROOTS", folder );
+    fixture( L"data", "Nexus.Extra", "D00000000002", "Nexus.Base", "B00000000001", 1, FALSE );
+    fixture( L"related", "Nexus.Related", "B00000000002", nullptr, nullptr, 2, TRUE );
+    fixture( L"sibling", "Nexus.Sibling", "B00000000003", nullptr, nullptr, 3, TRUE );
+    WCHAR related_layout[MAX_PATH], sibling_layout[MAX_PATH];
+    content_join( folder, L"related\\layout_00000002-1111-2222-3333-444444444444.xml", related_layout );
+    content_join( folder, L"sibling\\layout_00000003-1111-2222-3333-444444444444.xml", sibling_layout );
+    std::string many = "<Package><Chunk Id='7'>";
+    for ( unsigned i = 0; i < 257; ++i ) many += "<FileGroup SourcePath='.' Include='logo.png'/>";
+    write_text( related_layout, ( many + "</Chunk></Package>" ).c_str() );
+    write_text( sibling_layout, "<Package><Chunk Id='7' Features='Maps'><FileGroup SourcePath='.' Include='logo.png'/></Chunk></Package>" );
+    XPackageDetails running{};
+    running.packageIdentifier = "00000000111122223333444444444444";
+    running.storeId = "B00000000001";
+    running.kind = XPackageKind::Game;
+    const auto game = []( void *arg, const XPackageDetails *details ) WINAPI -> BOOLEAN {
+        auto &index = *static_cast<unsigned *>( arg );
+        CHECK( "related-game-index", details->kind == XPackageKind::Game && details->index == index++ && details->count == expected );
+        CHECK( "related-game-scope", !details->index || expected == 3 || !strcmp( details->storeId, "B00000000002" ) );
+        return !stop_early;
+    };
+    unsigned n = 0;
+    expected = 2;
+    CHECK( "related-game", enumerate_content_packages( XPackageEnumerationScope::ThisAndRelated, &n, game, &running, true ) == S_OK && n == expected );
+    expected = 3;
+    n = 0;
+    CHECK( "publisher-game", enumerate_content_packages( XPackageEnumerationScope::ThisPublisher, &n, game, &running, true ) == S_OK && n == expected );
+    stop_early = TRUE;
+    n = 0;
+    CHECK( "publisher-game-stop", enumerate_content_packages( XPackageEnumerationScope::ThisPublisher, &n, game, &running, true ) == S_OK && n == 1 );
+    stop_early = FALSE;
+    char related[33];
+    XPackageKind kind{};
+    CHECK( "related-game-id", xpackage_query_identifier( "B00000000002", sizeof( related ), related ) == S_OK &&
+           !strcmp( related, "00000002111122223333444444444444" ) && static_cast<IXPackageImpl4 *>( GetPackageInterface() )->XPackageGetKind( related, &kind ) == S_OK && kind == XPackageKind::Game );
+    CHECK( "related-game-no-sibling", xpackage_query_identifier( "B00000000003", sizeof( related ), related ) == E_INVALIDARG );
+    auto *games = static_cast<IXPackageImpl4 *>( GetPackageInterface() );
+    const char *large = "00000002111122223333444444444444", *sibling = "00000003111122223333444444444444";
+    XPackageChunkSelector number{};
+    number.type = XPackageChunkSelectorType::Chunk;
+    number.chunkId = 7;
+    XPackageChunkAvailability state{};
+    CHECK( "related-large-ready", games->XPackageFindChunkAvailability( large, 1, &number, &state ) == S_OK && state == XPackageChunkAvailability::Ready );
+    CHECK( "related-change-order", games->XPackageChangeChunkInstallOrder( large, 1, &number ) == S_OK );
+    CHECK( "publisher-kind", games->XPackageGetKind( sibling, &kind ) == S_OK && kind == XPackageKind::Game );
+    CHECK( "publisher-change-order", games->XPackageChangeChunkInstallOrder( sibling, 1, &number ) == S_OK );
+    XPackageInstallationMonitorHandle other{};
+    CHECK( "publisher-monitor", games->XPackageCreateInstallationMonitor( sibling, 1, &number, 0, nullptr, &other ) == S_OK && other );
+    games->XPackageCloseInstallationMonitorHandle( other );
+    XPackageMountHandle mount{};
+    CHECK( "publisher-not-licensed-content", package_mount_legacy( sibling, &mount ) == E_ACCESSDENIED && !mount );
+    write_text( related_layout, ( many + "<FileGroup SourcePath='.' Include='missing.bin'/></Chunk></Package>" ).c_str() );
+    CHECK( "related-large-missing", FAILED( games->XPackageFindChunkAvailability( large, 1, &number, &state ) ) && state == XPackageChunkAvailability::Unavailable );
+    CHECK( "related-order-missing", FAILED( games->XPackageChangeChunkInstallOrder( large, 1, &number ) ) );
+    write_text( related_layout, "<Package><Chunk Id='7'><FileGroup SourcePath='.' Include='logo.png'/></Chunk></Package>" );
+    const char *id = "00000001111122223333444444444444";
+    WCHAR layout[MAX_PATH];
+    content_join( folder, L"data\\layout_00000001-1111-2222-3333-444444444444.xml", layout );
+    write_text( layout, "<Package><Recipes><Recipe Id='A' IncludedFeatures='Extra'><StoreId>D00000000002</StoreId>"
+        "<StoreId>D00000000003</StoreId></Recipe><Recipe Id='B' IncludedFeatures='Extra'><StoreId>D00000000002</StoreId>"
+        "</Recipe></Recipes><Features><Feature Id='Extra' DisplayName='Extra &amp; more' Tags='Map;Bonus'/>"
+        "<Feature Id='Secret' Hidden='true' Tags='Hidden'/></Features>"
+        "<Chunk Id='1' Tags='Map' Languages='en-US;fr-FR'><FileGroup SourcePath='.' Include='logo.png'/></Chunk>"
+        "<Chunk Id='2' Tags='Other' Languages='en-US'><FileGroup SourcePath='.' Include='MicrosoftGame.Config'/></Chunk></Package>" );
+    auto *api = GetPackageInterface();
+    unsigned seen = 0;
+    CHECK( "feature-list", api->XPackageEnumerateFeatures( id, &seen, feature_visit ) == S_OK && seen == 2 );
+    stop_early = TRUE;
+    seen = 0;
+    CHECK( "feature-stop", api->XPackageEnumerateFeaturesLegacy( id, &seen, feature_visit ) == S_OK && seen == 1 );
+    stop_early = FALSE;
+    CHECK( "feature-unknown", FAILED( api->XPackageEnumerateFeatures( "unknown", &seen, feature_visit ) ) );
+    XPackageChunkSelector selectors[2]{};
+    selectors[0].type = XPackageChunkSelectorType::Language;
+    selectors[0].language = "en-US";
+    selectors[1].type = XPackageChunkSelectorType::Tag;
+    selectors[1].tag = "Map";
+    XPackageInstallationMonitorHandle monitor = nullptr;
+    CHECK( "installed-monitor", api->XPackageInstallChunks( id, 2, selectors, 0, FALSE, nullptr, &monitor ) == S_OK && monitor );
+    XPackageInstallationProgress progress{};
+    api->XPackageGetInstallationProgress( monitor, &progress );
+    CHECK( "installed-intersection", progress.completed && progress.totalBytes == strlen( "synthetic payload, not a game" ) &&
+           progress.installedBytes == progress.totalBytes );
+    api->XPackageCloseInstallationMonitorHandle( monitor );
+    UINT64 size = 123;
+    BOOLEAN prompt = TRUE;
+    CHECK( "installed-estimate", api->XPackageEstimateDownloadSize( id, 2, selectors, &size, &prompt ) == S_OK && !size && !prompt );
+    selectors[0].language = "fr-FR;en-US";
+    CHECK( "installed-languages", api->XPackageEstimateDownloadSize( id, 2, selectors, &size, nullptr ) == S_OK && !size );
+    selectors[0].language = "en-US;;fr-FR";
+    CHECK( "installed-empty-token", api->XPackageEstimateDownloadSize( id, 2, selectors, &size, nullptr ) == E_INVALIDARG );
+    selectors[0].type = XPackageChunkSelectorType::Chunk;
+    selectors[0].chunkId = 1;
+    CHECK( "uninstall-integer-invalid", api->XPackageUninstallChunks( id, 1, selectors ) == E_INVALIDARG );
+    CHECK( "uninstall-no-implicit-delete", api->XPackageUninstallChunks( id, 2, selectors ) == E_NOTIMPL );
+    selectors[0].type = XPackageChunkSelectorType::Feature;
+    selectors[0].feature = "Extra";
+    CHECK( "installed-feature-estimate", api->XPackageEstimateDownloadSize( id, 1, selectors, &size, nullptr ) == S_OK && !size );
+    CHECK( "installed-null-selectors", api->XPackageEstimateDownloadSize( id, 1, nullptr, &size, nullptr ) == E_INVALIDARG );
+    CHECK( "installed-limit", api->XPackageEstimateDownloadSize( id, CHUNKS_MAX + 1, selectors, &size, nullptr ) == E_INVALIDARG );
+    selectors[0].feature = "Missing";
+    XPackageChunkAvailability av{};
+    CHECK( "installed-all", api->XPackageFindChunkAvailability( id, 0, nullptr, &av ) == S_OK && av == XPackageChunkAvailability::Ready );
+    CHECK( "installed-invalid-selection", api->XPackageFindChunkAvailability( id, 1, nullptr, &av ) == E_INVALIDARG );
+    CHECK( "installed-unknown-feature", api->XPackageFindChunkAvailability( id, 1, selectors, &av ) == S_OK &&
+           av == XPackageChunkAvailability::Unavailable );
+    CHECK( "installed-no-transfer", api->XPackageInstallChunks( id, 1, selectors, 0, TRUE, nullptr, &monitor ) == E_NOTIMPL && !monitor );
+    size = 42;
+    CHECK( "installed-unknown-size", api->XPackageEstimateDownloadSize( id, 1, selectors, &size, nullptr ) == E_NOTIMPL && size == 42 );
+    auto threads = x_threading_impl;
+    XTaskQueueHandle queue = nullptr;
+    CHECK( "installed-queue", threads->XTaskQueueCreate( XTaskQueueDispatchMode::Manual, XTaskQueueDispatchMode::Manual, &queue ) == S_OK );
+    for ( int mode = 0; mode < 3; ++mode )
+    {
+        char feature[12] = "Extra";
+        XAsyncBlock async{};
+        async.queue = queue;
+        unsigned calls = 0;
+        async.context = &calls;
+        async.callback = []( XAsyncBlock *a ) WINAPI { ++*static_cast<unsigned *>( a->context ); };
+        selectors[0].feature = mode == 2 ? "unknown" : feature;
+        const auto hr = api->XPackageInstallChunksAsync( id, 1, selectors, 100, FALSE, &async );
+        CHECK( "installed-async", hr == S_OK );
+        if ( FAILED( hr ) ) continue;
+        feature[0] = 'Z';
+        CHECK( "installed-pending", api->XPackageInstallChunksResult( &async, &monitor ) == E_PENDING && !monitor );
+        if ( mode == 1 ) threads->XAsyncCancel( &async );
+        threads->XTaskQueueDispatch( queue, XTaskQueuePort::Work, 200 );
+        threads->XTaskQueueDispatch( queue, XTaskQueuePort::Completion, 500 );
+        CHECK( "installed-once", calls == 1 );
+        CHECK( "installed-result", api->XPackageInstallChunksResult( &async, &monitor ) ==
+               ( mode == 1 ? E_ABORT : mode == 2 ? E_NOTIMPL : S_OK ) && !!monitor == !mode );
+        if ( monitor )
+        {
+            api->XPackageGetInstallationProgress( monitor, &progress );
+            CHECK( "installed-async-complete", progress.completed );
+            api->XPackageCloseInstallationMonitorHandle( monitor );
+            CHECK( "installed-canceled-poll-drained", threads->XTaskQueueDispatch( queue, XTaskQueuePort::Work, 2000 ) &&
+                   !threads->XTaskQueueDispatch( queue, XTaskQueuePort::Work, 0 ) && calls == 1 );
+            CHECK( "installed-once-only", FAILED( api->XPackageInstallChunksResult( &async, &monitor ) ) && !monitor );
+        }
+    }
+    threads->XTaskQueueCloseHandle( queue );
+    write_text( layout, "<Package><Features><Feature Id='A' Tags='one'/><Feature Id='A' Tags='two'/></Features>"
+        "<Chunk Id='1'><FileGroup SourcePath='.' Include='logo.png'/></Chunk></Package>" );
+    seen = 0;
+    CHECK( "feature-duplicate", FAILED( api->XPackageEnumerateFeatures( id, &seen, feature_visit ) ) && !seen );
+    write_text( layout, "<Package><Chunk Id='1'><FileGroup SourcePath='.' Include='logo.png'/></Chunk></Package>" );
+    CHECK( "feature-empty", api->XPackageEnumerateFeatures( id, &seen, feature_visit ) == S_OK && !seen );
+    write_text( layout, "<Package><Chunk Id='1' Tags='Map#hd'><FileGroup SourcePath='.' Include='logo.png'/></Chunk></Package>" );
+    CHECK( "feature-conditional", api->XPackageEstimateDownloadSize( id, 1, selectors + 1, &size, nullptr ) == E_NOTIMPL );
+    number.chunkId = 1;
+    CHECK( "dlc-numeric-found", api->XPackageFindChunkAvailability( id, 1, &number, &av ) == S_OK && av == XPackageChunkAvailability::Ready );
+    write_text( layout, "<Package><Chunk Id='1'><FileGroup SourcePath='.' Include='absent.bin'/></Chunk></Package>" );
+    CHECK( "dlc-numeric-lost", FAILED( api->XPackageFindChunkAvailability( id, 1, &number, &av ) ) && av == XPackageChunkAvailability::Unavailable );
+    write_text( layout, ( many + "</Chunk></Package>" ).c_str() );
+    CHECK( "dlc-original-group-bound", FAILED( games->XPackageGetKind( id, &kind ) ) );
+}
+
 int main( int argc, char **argv )
 {
     WCHAR temporary[MAX_PATH];
@@ -2056,6 +2488,13 @@ int main( int argc, char **argv )
     GetTempPathW( MAX_PATH, temporary );
     swprintf( folder, MAX_PATH, L"%lsnexus-content-%lu-%lu", temporary, GetCurrentProcessId(), GetTickCount() );
     CHECK( "fixture-directory", CreateDirectoryW( folder, NULL ) );
+    if ( argc == 2 && !strcmp( argv[1], "--delivery-only" ) )
+    {
+        delivery_contract();
+        result_contract();
+        printf( "CHECKS %u FAILURES %u\n", checks, failures );
+        return failures ? 1 : 0;
+    }
     if ( argc == 2 && !strcmp( argv[1], "--optional-registration-only" ) )
     {
         test_optional_registration_resources();
@@ -2083,6 +2522,8 @@ int main( int argc, char **argv )
         SetEnvironmentVariableW( L"XODUS_CONTENT_ROOTS", folder );
         test_deployed_destination();
         test_deployed_host_source();
+        test_parent_contract();
+        test_root_capacity();
         printf( "CHECKS %u FAILURES %u\n", checks, failures );
         return failures ? 1 : 0;
     }
@@ -2106,6 +2547,8 @@ int main( int argc, char **argv )
     test_layout_size();
     test_deployed_dlc_containers();
     test_optional_registration_resources();
+    test_parent_contract();
+    test_root_capacity();
     printf( "CHECKS %u FAILURES %u\n", checks, failures );
     return failures ? 1 : 0;
 }

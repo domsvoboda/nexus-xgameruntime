@@ -115,7 +115,7 @@ static void run_tests(void)
         write_file(L"base.bin","larger synthetic file");state.bytes=reg+strlen("larger synthetic file");
         CHECK("resize-refresh",IXPackageImpl4_XPackageUpdateInstallationMonitor(package,monitor));
         CHECK("byte-only-change-notifies",IXThreadingImpl_XTaskQueueDispatch(threading,queue,XTaskQueuePort_Completion,1000)&&state.calls==2);
-        CHECK("unchanged-refresh",IXPackageImpl4_XPackageUpdateInstallationMonitor(package,monitor));
+        CHECK("unchanged-refresh",!IXPackageImpl4_XPackageUpdateInstallationMonitor(package,monitor));
         CHECK("unchanged-no-duplicate",!IXThreadingImpl_XTaskQueueDispatch(threading,queue,XTaskQueuePort_Completion,0));
         CHECK("unregister",IXPackageImpl4_XPackageUnregisterInstallationProgressChanged(package,monitor,token,TRUE));
         IXPackageImpl4_XPackageCloseInstallationMonitorHandle(package,monitor);IXThreadingImpl_XTaskQueueCloseHandle(threading,queue);
@@ -127,7 +127,8 @@ static void run_tests(void)
     write_file(layout_name,layout);
     monitor=create(1,selectors,NULL);ready(monitor,reg+strlen("larger synthetic file"));
     write_file(layout_name,"not package metadata");
-    CHECK("invalid-refresh-fails",!IXPackageImpl4_XPackageUpdateInstallationMonitor(package,monitor));
+    CHECK("invalid-refresh-clears-ready",IXPackageImpl4_XPackageUpdateInstallationMonitor(package,monitor));
+    CHECK("invalid-refresh-unchanged",!IXPackageImpl4_XPackageUpdateInstallationMonitor(package,monitor));
     unknown(monitor);IXPackageImpl4_XPackageCloseInstallationMonitorHandle(package,monitor);
     write_file(layout_name,layout);
     IXPackageImpl4_Release(package);IXThreadingImpl_Release(threading);FreeLibrary(dll);

@@ -176,6 +176,31 @@ int main(int argc, char **argv)
         IXThreadingImpl_XAsyncComplete(threads, &test.block, S_OK, sizeof(DWORD));
         CHECK("reject-wrong-result-identity", IXThreadingImpl_XAsyncGetResult(threads, &test.block, NULL, sizeof(result), result, &used) == E_INVALIDARG);
         CHECK("reject-null-result-buffer", IXThreadingImpl_XAsyncGetResult(threads, &test.block, &test, sizeof(result), NULL, &used) == E_INVALIDARG);
+        /* BEGIN one-shot result: consume, then use an independent positive control. */
+        CHECK("null-consumed", IXThreadingImpl_XAsyncGetResult(threads, &test.block, &test, sizeof(result), result, &used) == (HRESULT)0x8000000E && !result[0] && !used);
+        drain();
+        CHECK("null-cleanup-once", test.callbacks == 1 && test.cleanup == 1);
+    init(&test); test.expected = S_OK; test.result_capacity = sizeof(DWORD);
+    {
+        DWORD result = 0;
+        SIZE_T used = 0;
+        CHECK("cancel-after-complete-begin",
+              IXThreadingImpl_XAsyncBegin(threads, &test.block, &test, &test, "cancel-after-complete", provider) == S_OK);
+        IXThreadingImpl_XAsyncComplete(threads, &test.block, S_OK, sizeof(DWORD));
+        drain();
+        CHECK("cancel-after-complete-callback", test.callbacks == 1 && !test.cleanup);
+        IXThreadingImpl_XAsyncCancel(threads, &test.block);
+        CHECK("cancel-after-complete-not-forwarded", test.cancels == 0);
+        CHECK("cancel-after-complete-result",
+              IXThreadingImpl_XAsyncGetResult(threads, &test.block, &test, sizeof(result), &result, &used) == S_OK &&
+                  result == 0x12345678 && used == sizeof(DWORD));
+        drain();
+        CHECK("cancel-after-complete-cleanup", test.cleanup == 1);
+    }
+        init(&test); test.expected = S_OK; test.result_capacity = sizeof(result);
+        CHECK("fresh-begin", IXThreadingImpl_XAsyncBegin(threads, &test.block, &test, &test, "capacity", provider) == S_OK);
+        IXThreadingImpl_XAsyncComplete(threads, &test.block, S_OK, sizeof(DWORD));
+        /* END one-shot result */
         CHECK("accept-larger-result-buffer", IXThreadingImpl_XAsyncGetResult(threads, &test.block, &test, sizeof(result), result, &used) == S_OK);
         CHECK("payload-and-used-size", result[0] == 0x12345678 && used == sizeof(DWORD));
         drain();
@@ -242,6 +267,12 @@ int main(int argc, char **argv)
         CHECK("security-complete", IXThreadingImpl_XAsyncGetStatus(threads, &block, TRUE) == S_OK);
         CHECK("security-result-size", IXNetworkingImpl2_XNetworkingQuerySecurityInformationForUrlUtf16AsyncResultSize(network, &block, &required) == S_OK && required == sizeof(result));
         CHECK("security-small-result", IXNetworkingImpl2_XNetworkingQuerySecurityInformationForUrlUtf16AsyncResult(network, &block, sizeof(result) - 1, &used, (UINT8 *)&result, &information) == HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER) && information == NULL);
+        /* BEGIN one-shot result: consume, then use an independent positive control. */
+        CHECK("security-small-consumed", IXNetworkingImpl2_XNetworkingQuerySecurityInformationForUrlUtf16AsyncResult(network, &block, sizeof(result), &used, (UINT8 *)&result, &information) == (HRESULT)0x8000000E && information == NULL);
+        ZeroMemory(&block, sizeof(block));
+        CHECK("security-fresh-begin", IXNetworkingImpl2_XNetworkingQuerySecurityInformationForUrlUtf16Async(network, L"https://example.invalid/", &block) == S_OK);
+        CHECK("security-fresh-complete", IXThreadingImpl_XAsyncGetStatus(threads, &block, TRUE) == S_OK);
+        /* END one-shot result */
         CHECK("security-result", IXNetworkingImpl2_XNetworkingQuerySecurityInformationForUrlUtf16AsyncResult(network, &block, sizeof(result), &used, (UINT8 *)&result, &information) == S_OK && information == &result && used == sizeof(result));
         CHECK("security-tls-policy", result.enabledHttpSecurityProtocolFlags == 0x2800 && !result.thumbprintCount && !result.thumbprints);
         CHECK("security-invalid-certificate-handle", FAILED(IXNetworkingImpl2_XNetworkingVerifyServerCertificate(network, (void *)1, &result)));

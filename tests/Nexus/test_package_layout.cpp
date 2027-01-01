@@ -266,9 +266,28 @@ TEST( NexusPackageAbi, UnknownPackageIdentifiersCannotBeReportedAsAnInstalledGam
     ASSERT_EQ( query( CLSID_XPackageImpl, __uuidof( IXPackageImpl4 ), reinterpret_cast<void **>( &package ) ), S_OK );
     XPackageKind kind = XPackageKind::PublisherContent;
     EXPECT_EQ( package->XPackageGetKind( "99999999999999999999999999999999", &kind ),
-               E_GAMEPACKAGE_NO_PACKAGE_IDENTIFIER );
+               HRESULT_FROM_WIN32( ERROR_NOT_FOUND ) );
     EXPECT_EQ( kind, XPackageKind::PublisherContent );
-    EXPECT_EQ( package->XPackageGetKind( "not-a-package", &kind ), E_INVALIDARG );
+    EXPECT_EQ( package->XPackageGetKind( "not-a-package", &kind ), HRESULT_FROM_WIN32( ERROR_NOT_FOUND ) );
+    EXPECT_EQ( package->XPackageGetKind( nullptr, &kind ), E_INVALIDARG );
+    EXPECT_EQ( kind, XPackageKind::PublisherContent );
+    XPackageChunkSelector selector{};
+    selector.type = XPackageChunkSelectorType::Chunk;
+    selector.chunkId = 1;
+    UINT64 size = 123;
+    constexpr char missing[] = "99999999999999999999999999999999";
+    EXPECT_EQ( package->XPackageEstimateDownloadSize( missing, 1, &selector, &size, nullptr ), E_INVALIDARG );
+    selector.type = XPackageChunkSelectorType::Tag;
+    selector.tag = "Synthetic";
+    EXPECT_EQ( package->XPackageEstimateDownloadSize( missing, 1, &selector, &size, nullptr ),
+               E_GAMEPACKAGE_NO_PACKAGE_IDENTIFIER );
+    EXPECT_EQ( size, 123u );
+    char locale[2] = { '!', '!' };
+    EXPECT_EQ( package->XPackageGetUserLocale( 0, locale ), E_NOT_SUFFICIENT_BUFFER );
+    EXPECT_EQ( locale[0], '!' );
+    EXPECT_EQ( package->XPackageGetUserLocale( 1, locale ), S_OK );
+    EXPECT_EQ( locale[0], 0 );
+    EXPECT_EQ( locale[1], '!' );
     package->Release();
     FreeLibrary( dll );
 }

@@ -6,7 +6,9 @@
 #include <libxml/tree.h>
 #include "../../Runtime/DlcDiagnostics.h"
 
-#define CONTENT_MAX_PACKAGES 128
+#define CONTENT_MAX_ROOTS 128
+/* The scanned base game and other nearby parents are not launch roots. */
+#define CONTENT_MAX_PACKAGES ( CONTENT_MAX_ROOTS + 128 )
 #define CONTENT_MAX_DIRECTORIES 512
 #define CONTENT_MAX_IDS 256
 #define CONTENT_XML_LIMIT ( 1024 * 1024 )
@@ -92,7 +94,7 @@ struct content_package
     char dependency[256], allowed[CONTENT_MAX_IDS][13];
     UINT32 allowed_count;
     XVersion version;
-    char display[256], description[1024], publisher[256];
+    char display[256], description[1024], publisher[256], title[32];
     BOOL content, extracted_layout;
 };
 struct content_snapshot
@@ -313,7 +315,7 @@ static BOOL content_layout_source( xmlNodePtr node, BOOL destination )
 {
     char value[MAX_PATH], normalized[MAX_PATH];
     if ( !content_text( node, "SourcePath", value, sizeof( value ) ) ) return FALSE;
-    if ( content_host_source( value ) ) return destination;
+    if ( !strcmp( value, ".." ) || content_host_source( value ) ) return destination;
     const char *suffix = value;
     while ( suffix[0] == '.' && suffix[1] == '.' && ( suffix[2] == '/' || suffix[2] == '\\' ) )
         suffix += 3;
@@ -430,7 +432,8 @@ static BOOL content_esm_directory( const WCHAR *root, const WCHAR *destination, 
 /* Validate every declaration before any tree is inspected, so an invalid path
  * cannot hide behind the other coordinate. A build SourcePath is accepted only
  * with an explicit destination; only that coordinate can then resolve files. */
-static BOOL content_layout_declarations( xmlNodePtr node, UINT depth, UINT *groups )
+#define CONTENT_GAME_GROUPS_MAX 65536
+static BOOL content_layout_declarations( xmlNodePtr node, UINT depth, UINT *groups, UINT limit = 256 )
 {
     char include[MAX_PATH], prefix[MAX_PATH];
     const char *leaf;
@@ -443,7 +446,7 @@ static BOOL content_layout_declarations( xmlNodePtr node, UINT depth, UINT *grou
         {
             source = xmlHasProp( node, ( xmlChar * )"SourcePath" ) != NULL;
             destination = xmlHasProp( node, ( xmlChar * )"DestinationPath" ) != NULL;
-            if ( ++*groups > 256 || ( !source && !destination ) ||
+            if ( ++*groups > limit || ( !source && !destination ) ||
                  !content_text( node, "Include", include, sizeof( include ) ) ||
                  !content_relative( include, TRUE ) ||
                  !content_include_parts( include, prefix, sizeof( prefix ), &leaf ) || !*leaf ||
@@ -451,7 +454,7 @@ static BOOL content_layout_declarations( xmlNodePtr node, UINT depth, UINT *grou
                  ( source && !content_layout_source( node, destination ) ) )
                 return FALSE;
         }
-        if ( !content_layout_declarations( node->children, depth + 1, groups ) ) return FALSE;
+        if ( !content_layout_declarations( node->children, depth + 1, groups, limit ) ) return FALSE;
     }
     return TRUE;
 }
@@ -459,7 +462,7 @@ static BOOL content_layout_declarations( xmlNodePtr node, UINT depth, UINT *grou
 #include "Registration.h"
 
 static BOOL content_layout_files( const WCHAR *root, xmlNodePtr node, UINT depth, UINT *groups,
-                                  enum content_layout_coordinate coordinate )
+                                  enum content_layout_coordinate coordinate, UINT limit = 256 )
 {
     char include[MAX_PATH], prefix[MAX_PATH], location[MAX_PATH];
     WCHAR relative[MAX_PATH], leaf[MAX_PATH], directory[MAX_PATH], pattern[MAX_PATH], *part;
@@ -473,14 +476,14 @@ static BOOL content_layout_files( const WCHAR *root, xmlNodePtr node, UINT depth
         if ( node->type != XML_ELEMENT_NODE ) continue;
         if ( !strcmp( ( char * )node->name, "FileGroup" ) )
         {
-            if ( ++*groups > 256 || !content_text( node, "Include", include, sizeof( include ) ) ||
+            if ( ++*groups > limit || !content_text( node, "Include", include, sizeof( include ) ) ||
                  !content_relative( include, TRUE ) ||
                   !content_include_parts( include, prefix, sizeof( prefix ), &suffix ) || !*suffix )
                 return FALSE;
             if ( content_registration_resource( node, include ) )
             {
                 if ( FAILED( content_visit_registration( root, node, []( const WCHAR *, const WCHAR *, UINT64 ) { return S_OK; } ) ) ||
-                     !content_layout_files( root, node->children, depth + 1, groups, coordinate ) ) return FALSE;
+                     !content_layout_files( root, node->children, depth + 1, groups, coordinate, limit ) ) return FALSE;
                 continue;
             }
             if ( coordinate == CONTENT_LAYOUT_SOURCE )
@@ -527,6 +530,8 @@ static BOOL content_layout_files( const WCHAR *root, xmlNodePtr node, UINT depth
             for ( part = leaf; *part; ++part )
                 if ( *part == '/' ) *part = '\\';
             if ( !content_join( directory, leaf, pattern ) ) return FALSE;
+            std::wstring exclusion;
+            if ( FAILED( content_exclusion_leaf( node, prefix, exclusion ) ) ) return FALSE;
             const BOOL optional = coordinate == CONTENT_LAYOUT_EXTRACTED && content_optional_launch_xvd( node, prefix, suffix );
             if ( ( find = FindFirstFileW( pattern, &data ) ) == INVALID_HANDLE_VALUE )
             {
@@ -536,6 +541,7 @@ static BOOL content_layout_files( const WCHAR *root, xmlNodePtr node, UINT depth
             found = FALSE;
             do
             {
+                if ( !exclusion.empty() && content_pattern( exclusion, data.cFileName ) ) continue;
                 if ( !( data.dwFileAttributes & ( FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT ) ) )
                 {
                     found = TRUE;
@@ -551,7 +557,7 @@ static BOOL content_layout_files( const WCHAR *root, xmlNodePtr node, UINT depth
             FindClose( find );
             if ( !found ) return FALSE;
         }
-        if ( !content_layout_files( root, node->children, depth + 1, groups, coordinate ) ) return FALSE;
+        if ( !content_layout_files( root, node->children, depth + 1, groups, coordinate, limit ) ) return FALSE;
     }
     return TRUE;
 }
@@ -561,15 +567,15 @@ static BOOL content_layout_files( const WCHAR *root, xmlNodePtr node, UINT depth
  * The declared source coordinate is only a fallback for a tree that was not
  * remapped. */
 static BOOL content_layout_coordinate( const WCHAR *root, xmlNodePtr node,
-                                       enum content_layout_coordinate *coordinate, UINT *groups )
+                                       enum content_layout_coordinate *coordinate, UINT *groups, UINT limit = 256 )
 {
     UINT declared = 0, visited = 0;
-    if ( !content_layout_declarations( node, 0, &declared ) || !declared )
+    if ( !content_layout_declarations( node, 0, &declared, limit ) || !declared )
     {
         nexus_dlc_diagnostic( NEXUS_DLC_STAGE_LAYOUT_INVALID, E_INVALIDARG, declared );
         return FALSE;
     }
-    if ( content_layout_files( root, node, 0, &visited, CONTENT_LAYOUT_DESTINATION ) && visited )
+    if ( content_layout_files( root, node, 0, &visited, CONTENT_LAYOUT_DESTINATION, limit ) && visited )
     {
         *coordinate = CONTENT_LAYOUT_DESTINATION;
         if ( groups ) *groups = visited;
@@ -577,7 +583,7 @@ static BOOL content_layout_coordinate( const WCHAR *root, xmlNodePtr node,
         return TRUE;
     }
     visited = 0;
-    if ( content_layout_files( root, node, 0, &visited, CONTENT_LAYOUT_SOURCE ) && visited )
+    if ( content_layout_files( root, node, 0, &visited, CONTENT_LAYOUT_SOURCE, limit ) && visited )
     {
         *coordinate = CONTENT_LAYOUT_SOURCE;
         if ( groups ) *groups = visited;
@@ -585,7 +591,7 @@ static BOOL content_layout_coordinate( const WCHAR *root, xmlNodePtr node,
         return TRUE;
     }
     visited = 0;
-    if ( content_layout_files( root, node, 0, &visited, CONTENT_LAYOUT_EXTRACTED ) && visited )
+    if ( content_layout_files( root, node, 0, &visited, CONTENT_LAYOUT_EXTRACTED, limit ) && visited )
     {
         *coordinate = CONTENT_LAYOUT_EXTRACTED;
         if ( groups ) *groups = visited;
@@ -621,11 +627,13 @@ static BOOL content_load_layout( struct content_package *package )
         doc = content_read_xml( path, CONTENT_LAYOUT_XML_LIMIT );
         root = doc ? xmlDocGetRootElement( doc ) : NULL;
         valid = root && !strcmp( ( char * )root->name, "Package" ) &&
-                content_layout_coordinate( package->path, root->children, &coordinate, &groups ) && groups;
+                content_layout_coordinate( package->path, root->children, &coordinate, &groups,
+                                           package->content ? 256 : CONTENT_GAME_GROUPS_MAX ) && groups;
         if ( doc ) xmlFreeDoc( doc );
         if ( !valid ) break;
         package->extracted_layout = coordinate == CONTENT_LAYOUT_EXTRACTED;
     } while ( FindNextFileW( find, &data ) );
+    if ( valid && GetLastError() != ERROR_NO_MORE_FILES ) valid = FALSE;
     FindClose( find );
     return valid;
 }
@@ -647,6 +655,10 @@ static BOOL content_load( const WCHAR *path, struct content_package *package )
     appx = xmlDocGetRootElement( manifest );
     if ( !game || strcmp( ( char * )game->name, "Game" ) || !appx || strcmp( ( char * )appx->name, "Package" ) )
         goto done;
+    /* Console publisher content cannot be identified as ordinary PC DLC,
+     * even if the mutually exclusive AllowedProducts was supplied too. */
+    for ( node = game->children; node; node = node->next )
+        if ( node->type == XML_ELEMENT_NODE && xmlStrEqual( node->name, BAD_CAST "PublisherContentBaseProduct" ) ) goto done;
     identity = content_child( game, "Identity" );
     other = content_child( appx, "Identity" );
     if ( !content_text( identity, "Name", package->identity, sizeof( package->identity ) ) ||
@@ -664,9 +676,15 @@ static BOOL content_load( const WCHAR *path, struct content_package *package )
     if ( dependency || other )
     {
         if ( !content_text( dependency, "Name", package->dependency, sizeof( package->dependency ) ) ||
-             !content_text( other, "Name", value, sizeof( value ) ) || strcmp( package->dependency, value ) ||
-             content_child( game, "Executables" ) || content_child( appx, "Applications" ) )
+             !content_text( other, "Name", value, sizeof( value ) ) || strcmp( package->dependency, value ) )
             goto done;
+        /* Presence is disqualifying even if duplicate sections would make
+         * content_child return null. Check both game config schema spellings. */
+        for ( node = game->children; node; node = node->next )
+            if ( node->type == XML_ELEMENT_NODE && ( xmlStrEqual( node->name, BAD_CAST "Executables" ) ||
+                 xmlStrEqual( node->name, BAD_CAST "ExecutableList" ) ) ) goto done;
+        for ( node = appx->children; node; node = node->next )
+            if ( node->type == XML_ELEMENT_NODE && xmlStrEqual( node->name, BAD_CAST "Applications" ) ) goto done;
         package->content = TRUE;
         node = content_child( game, "AllowedProducts" );
         for ( node = node ? node->children : NULL; node; node = node->next )
@@ -685,6 +703,7 @@ static BOOL content_load( const WCHAR *path, struct content_package *package )
     content_text( node, "DefaultDisplayName", package->display, sizeof( package->display ) );
     content_text( node, "Description", package->description, sizeof( package->description ) );
     content_text( node, "PublisherDisplayName", package->publisher, sizeof( package->publisher ) );
+    content_text( content_child( game, "TitleId" ), NULL, package->title, sizeof( package->title ) );
     ok = TRUE;
 done:
     if ( config ) xmlFreeDoc( config );
@@ -734,7 +753,7 @@ static HRESULT content_add( struct content_snapshot *snapshot, const WCHAR *path
 /* Bounded direct-child discovery only. Additional installation locations may
  * be supplied as semicolon-separated absolute Windows paths. Never scan an
  * entire drive, recurse into prefixes or derive installation from a receipt. */
-static HRESULT content_scan( struct content_snapshot *snapshot, const WCHAR *path )
+static HRESULT content_scan( struct content_snapshot *snapshot, const WCHAR *path, bool explicit_root = false )
 {
     WCHAR pattern[MAX_PATH], child[MAX_PATH];
     WIN32_FIND_DATAW data;
@@ -742,6 +761,13 @@ static HRESULT content_scan( struct content_snapshot *snapshot, const WCHAR *pat
     HRESULT hr = content_add( snapshot, path );
     UINT entries = 0;
     if ( FAILED( hr ) || !content_join( path, L"*", pattern ) ) return hr;
+    /* A validated launch package is a leaf, not a library. Counting each of
+     * its payload subdirectories as a potential package can use the entire
+     * directory budget before reaching the final launch root. Preserve the
+     * direct-child discovery contract for container paths. */
+    if ( explicit_root )
+        for ( UINT i = 0; i < snapshot->count; ++i )
+            if ( snapshot->packages[i].content && !wcsicmp( snapshot->packages[i].path, path ) ) return S_OK;
     if ( ( find = FindFirstFileW( pattern, &data ) ) == INVALID_HANDLE_VALUE ) return S_OK;
     do
     {
@@ -811,22 +837,33 @@ static HRESULT content_discover( struct content_snapshot *snapshot )
             goto done;
         }
         roots[0] = 0;
-        if ( GetEnvironmentVariableW( L"XODUS_CONTENT_ROOTS", roots, length ) >= length )
+        if ( GetEnvironmentVariableW( L"XODUS_CONTENT_ROOTS", roots, length ) != length - 1 )
         {
             free( roots );
             hr = E_INVALIDARG;
             goto done;
         }
-        for ( sep = roots, i = 0; sep && *sep; sep = next )
+        /* Validate the entire list before opening any explicit root. Otherwise
+         * unrelated manifest errors can hide a malformed trailing entry. */
+        for ( sep = roots, i = 0; sep; sep = next )
         {
             next = wcschr( sep, ';' );
             if ( next ) *next++ = 0;
-            if ( ++i > 64 || !content_absolute( sep ) )
+            /* Reserve the separator, layout_<guid>.xml and terminal NUL. */
+            if ( ++i > CONTENT_MAX_ROOTS || !content_absolute( sep ) || wcslen( sep ) + 1 + 47 >= MAX_PATH )
             {
                 hr = E_INVALIDARG;
                 break;
             }
-            if ( FAILED( hr = content_scan( snapshot, sep ) ) ) break;
+        }
+        if ( SUCCEEDED( hr ) )
+        {
+            sep = roots;
+            for ( UINT index = 0; index < i; ++index )
+            {
+                if ( FAILED( hr = content_scan( snapshot, sep, true ) ) ) break;
+                sep += wcslen( sep ) + 1;
+            }
         }
         free( roots );
         if ( FAILED( hr ) ) goto done;
@@ -875,8 +912,22 @@ static BOOL content_matches( const struct content_snapshot *snapshot, const stru
     return FALSE;
 }
 
+/* A parent declaration can relate DLC to a title. Reporting the game itself
+ * additionally requires a unique layout with accessible deployed files. */
+static BOOL content_game_match( const content_game &current, content_package &game, XPackageEnumerationScope scope,
+                                bool include_publisher = false )
+{
+    if ( game.content || !strcmp( game.store, current.store ) || scope == XPackageEnumerationScope::ThisOnly ) return FALSE;
+    bool match = ( include_publisher || scope == XPackageEnumerationScope::ThisPublisher ) &&
+                 current.publisher[0] && !strcmp( game.publisher_id, current.publisher );
+    if ( scope == XPackageEnumerationScope::ThisAndRelated )
+        for ( UINT i = 0; i < current.related_count; ++i ) match |= !strcmp( game.store, current.related[i] );
+    return match && content_load_layout( &game );
+}
+
 static HRESULT enumerate_content_packages( XPackageEnumerationScope scope, void *context,
-                                           XPackageEnumerationCallback *callback )
+                                           XPackageEnumerationCallback *callback, XPackageDetails *running = nullptr,
+                                           bool games = false )
 {
     struct content_snapshot *snapshot;
     XPackageDetails details;
@@ -889,21 +940,43 @@ static HRESULT enumerate_content_packages( XPackageEnumerationScope scope, void 
     if ( !content_id( snapshot->current.store ) || !snapshot->current.identity[0] )
     {
         free( snapshot );
+        if ( running ) callback( context, running );
         return S_OK;
     }
     if ( SUCCEEDED( hr = content_discover( snapshot ) ) )
     {
+        bool selected[CONTENT_MAX_PACKAGES]{};
         for ( i = 0; i < snapshot->count; i++ )
-            if ( content_matches( snapshot, &snapshot->packages[i], scope ) ) count++;
-        nexus_dlc_diagnostic( NEXUS_DLC_STAGE_ENUM_MATCHES, S_OK, count );
+        {
+            auto &item = snapshot->packages[i];
+            selected[i] = games ? content_game_match( snapshot->current, item, scope ) : content_matches( snapshot, &item, scope );
+            if ( !selected[i] ) continue;
+            if ( games )
+            {
+                bool duplicate = running && !stricmp( running->packageIdentifier, item.identifier );
+                for ( UINT j = 0; j < snapshot->count; ++j )
+                    if ( ( ( j < i && selected[j] ) || snapshot->packages[j].content ) &&
+                         !stricmp( snapshot->packages[j].identifier, item.identifier ) ) duplicate = true;
+                if ( duplicate ) { free( snapshot ); return HRESULT_FROM_WIN32( ERROR_INVALID_DATA ); }
+            }
+            ++count;
+        }
+        if ( !games ) nexus_dlc_diagnostic( NEXUS_DLC_STAGE_ENUM_MATCHES, S_OK, count );
+        if ( running )
+        {
+            running->count = ++count;
+            if ( !callback( context, running ) ) { free( snapshot ); return S_OK; }
+            ++index;
+        }
         for ( i = 0; i < snapshot->count; i++ )
         {
             const struct content_package *package = &snapshot->packages[i];
-            if ( !content_matches( snapshot, package, scope ) ) continue;
+            if ( !selected[i] ) continue;
             memset( &details, 0, sizeof( details ) );
             details.packageIdentifier = package->identifier;
             details.version = package->version;
-            details.kind = XPackageKind::Content;
+            details.kind = games ? XPackageKind::Game : XPackageKind::Content;
+            details.titleID = package->title[0] ? package->title : nullptr;
             details.displayName = package->display;
             details.description = package->description;
             details.publisher = package->publisher;
@@ -940,7 +1013,7 @@ static BOOLEAN WINAPI content_identifier_match( void *arg, const XPackageDetails
 
 /* This is installation lookup only. No license or online request is involved.
  * Unknown or ambiguous products are not mapped to another package. */
-static HRESULT content_query_identifier( const char *store, SIZE_T size, char *identifier )
+static HRESULT content_query_identifier( const char *store, SIZE_T size, char *identifier, HRESULT missing = E_INVALIDARG )
 {
     struct content_identifier_query query = { 0 };
     HRESULT hr;
@@ -951,7 +1024,9 @@ static HRESULT content_query_identifier( const char *store, SIZE_T size, char *i
     if ( FAILED( hr = enumerate_content_packages( XPackageEnumerationScope::ThisAndRelated, &query,
                                                   content_identifier_match ) ) )
         return hr;
-    if ( !query.found || query.ambiguous ) return E_INVALIDARG;
+    if ( !query.found && FAILED( hr = enumerate_content_packages( XPackageEnumerationScope::ThisAndRelated, &query,
+                                                                 content_identifier_match, nullptr, true ) ) ) return hr;
+    if ( !query.found || query.ambiguous ) return missing;
     memcpy( identifier, query.identifier, sizeof( query.identifier ) );
     return S_OK;
 }
@@ -966,7 +1041,7 @@ struct content_store_query
 static BOOLEAN WINAPI content_store_match( void *arg, const XPackageDetails *details )
 {
     auto query = static_cast<content_store_query *>( arg );
-    if ( strcmp( query->identifier, details->packageIdentifier ) ) return TRUE;
+    if ( stricmp( query->identifier, details->packageIdentifier ) ) return TRUE;
     if ( query->found && strcmp( query->store, details->storeId ) )
         query->ambiguous = TRUE;
     else
@@ -985,7 +1060,8 @@ HRESULT xpackage_query_content_store( const char *identifier, SIZE_T size, char 
     if ( store && size ) store[0] = 0;
     if ( !store || !identifier || strlen( identifier ) != 32 ) return E_INVALIDARG;
     for ( i = 0; i < 32; i++ )
-        if ( !( ( identifier[i] >= '0' && identifier[i] <= '9' ) || ( identifier[i] >= 'a' && identifier[i] <= 'f' ) ) )
+        if ( !( ( identifier[i] >= '0' && identifier[i] <= '9' ) || ( identifier[i] >= 'a' && identifier[i] <= 'f' ) ||
+                ( identifier[i] >= 'A' && identifier[i] <= 'F' ) ) )
             return E_INVALIDARG;
     if ( size < sizeof( query.store ) ) return E_NOT_SUFFICIENT_BUFFER;
     query.identifier = identifier;

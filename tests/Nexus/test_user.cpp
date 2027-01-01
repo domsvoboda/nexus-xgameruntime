@@ -3,6 +3,8 @@
 #include "../../src/System/User/XUserImpl.h"
 #include "../../src/System/User/Presence.h"
 #include "../../src/System/User/OfflineIdentity.h"
+#include "../../src/System/XGameSave.h"
+#include "../../src/System/XPackage.h"
 #include "../../src/Runtime/Configuration.h"
 #include "../../src/Runtime/TitleIdentityDiagnostics.h"
 #include <wincrypt.h>
@@ -18,6 +20,11 @@
 namespace
 {
 constexpr UINT32 PresenceTitle = 0x1234;
+class ResetSignedInUserBetweenTests final : public testing::EmptyTestEventListener
+{
+public:
+    void OnTestStart( const testing::TestInfo & ) override { EXPECT_EQ( ResetSignedInUserForTests(), S_OK ); }
+};
 class RuntimeEnvironment final : public testing::Environment
 {
 public:
@@ -28,6 +35,7 @@ public:
                                       "<TitleId>1234</TitleId></Game>";
         INITIALIZE_OPTIONS options{ 1, TRUE, gameConfig };
         ASSERT_EQ( nexus::InitializeGameConfiguration( &options ), S_OK );
+        testing::UnitTest::GetInstance()->listeners().Append( new ResetSignedInUserBetweenTests );
     }
 };
 const auto environment = testing::AddGlobalTestEnvironment( new RuntimeEnvironment );
@@ -108,6 +116,7 @@ public:
     std::string xid = "1234567890123456";
     std::string claimXid = "1234567890123456", privilegeText = "209 254";
     DWORD xstsStatus = 200;
+    std::vector<DWORD> xstsStatuses;
     std::vector<std::string> signedBodies;
     static std::string Endpoints()
     {
@@ -236,7 +245,10 @@ public:
         if ( refuseAuthorization ) return E_FAIL;
         { std::lock_guard<std::mutex> lock( rawMutex );
           signedBodies.emplace_back( static_cast<const char *>( body ), size ); }
-        *status = xstsStatus;
+        const auto statusIndex = call ? call - 1 : 0;
+        *status = xstsStatuses.empty() ? xstsStatus
+                                       : xstsStatuses[statusIndex < xstsStatuses.size() ? statusIndex
+                                                                                         : xstsStatuses.size() - 1];
         std::string response = R"({"Token":"synthetic-xsts","DisplayClaims":{"xui":[{"xid":")" + claimXid +
                                R"(","uhs":"synthetic-user-hash","prv":")" + privilegeText + R"("}]}})";
         if ( !notAfter.empty() ) response.insert( 1, "\"NotAfter\":\"" + notAfter + "\"," );
@@ -815,6 +827,62 @@ bool wait_privilege_refresh( XUser &user )
     return finished;
 }
 
+HRESULT wait_privilege_async_status( IXThreadingImpl *threads, XAsyncBlock *async )
+{
+    const auto deadline = GetTickCount64() + 5000;
+    while ( GetTickCount64() < deadline )
+    {
+        const auto status = threads->XAsyncGetStatus( async, FALSE );
+        if ( status != E_PENDING ) return status;
+        Sleep( 1 );
+    }
+    return E_PENDING;
+}
+
+HRESULT wait_privilege_result( IXThreadingImpl *threads, XUserImpl &api, XAsyncBlock *async )
+{
+    const auto status = wait_privilege_async_status( threads, async );
+    return status == E_PENDING ? status : api.XUserResolvePrivilegeWithUiResult( async );
+}
+
+struct ManualResolve
+{
+    IXThreadingImpl *threads = nullptr;
+    XTaskQueueHandle queue = nullptr;
+    XAsyncBlock async{};
+
+    HRESULT Start( XUserImpl &api, XUserHandle user )
+    {
+        auto hr = QueryApiImpl( CLSID_XThreadingImpl, __uuidof( IXThreadingImpl ),
+                                reinterpret_cast<void **>( &threads ) );
+        if ( FAILED( hr ) ) return hr;
+        hr = threads->XTaskQueueCreate( XTaskQueueDispatchMode::Manual, XTaskQueueDispatchMode::Manual, &queue );
+        if ( FAILED( hr ) )
+        {
+            threads->Release();
+            threads = nullptr;
+            return hr;
+        }
+        async.queue = queue;
+        hr = api.XUserResolvePrivilegeWithUiAsync( user, XUserPrivilegeOptions::AllUsers,
+                                                   XUserPrivilege::Multiplayer, &async );
+        if ( FAILED( hr ) )
+        {
+            threads->XTaskQueueCloseHandle( queue );
+            threads->Release();
+            queue = nullptr;
+            threads = nullptr;
+        }
+        return hr;
+    }
+
+    ~ManualResolve()
+    {
+        if ( queue ) threads->XTaskQueueCloseHandle( queue );
+        if ( threads ) threads->Release();
+    }
+};
+
 /* Move only the cache clock, then wake the real worker. No minute-long sleeps
  * and no production test knobs. The 60s cutoff itself is never overridden. */
 void advance_privilege_cache_age( XUser &user, ULONGLONG age )
@@ -878,6 +946,145 @@ protected:
         }
     }
 };
+}
+
+TEST_F( NexusPrivilegeRefresh, LocalPlayerSurvivesRefreshButCannotResolveToAnotherPlayer )
+{
+    XUserImpl api( transport );
+    XUserLocalId first{}, refreshed{}, replacement{};
+    XUserState state{};
+    ASSERT_EQ( api.XUserGetLocalId( user.get(), &first ), S_OK );
+    ASSERT_NE( first.value, 0u );
+    EXPECT_FALSE( api.XUserIsStoreUser( user.get() ) ); // Separate Store and Xbox accounts.
+    XUserHandle raw{};
+    ASSERT_EQ( api.XUserDuplicateHandle( user.get(), &raw ), S_OK );
+    User duplicate( raw );
+    ASSERT_NO_FATAL_FAILURE( SignIn( transport, next ) );
+    ASSERT_EQ( api.XUserGetLocalId( next.get(), &refreshed ), S_OK );
+    EXPECT_EQ( first.value, refreshed.value );
+    ASSERT_EQ( api.XUserFindUserByLocalId( first, &raw ), S_OK );
+    EXPECT_EQ( api.XUserCompare( raw, duplicate.get() ), 0 );
+    api.XUserCloseHandle( raw );
+    EXPECT_EQ( api.XUserGetState( duplicate.get(), &state ), S_OK );
+    EXPECT_EQ( state, XUserState::SignedIn );
+
+    // Keep the Store account, change only the player. A lookup deferred by
+    // the game must not silently return the replacement's handle.
+    nextTransport.xid = nextTransport.claimXid = "2234567890123456";
+    nextTransport.xml.replace( nextTransport.xml.find( "0123456789ABCDEF" ), 16, "1123456789ABCDEF" );
+    ASSERT_NO_FATAL_FAILURE( SignIn( nextTransport, next ) );
+    ASSERT_EQ( api.XUserGetLocalId( next.get(), &replacement ), S_OK );
+    EXPECT_NE( replacement.value, first.value );
+    ASSERT_EQ( api.XUserGetLocalId( duplicate.get(), &refreshed ), S_OK );
+    EXPECT_EQ( first.value, refreshed.value );
+    EXPECT_EQ( api.XUserGetState( duplicate.get(), &state ), S_OK );
+    EXPECT_EQ( state, XUserState::SignedOut );
+    EXPECT_EQ( api.XUserFindUserByLocalId( first, &raw ), E_GAMEUSER_USER_NOT_FOUND );
+    EXPECT_EQ( raw, nullptr );
+    if ( raw ) api.XUserCloseHandle( raw );
+    ASSERT_EQ( api.XUserFindUserByLocalId( replacement, &raw ), S_OK );
+    EXPECT_NE( api.XUserCompare( raw, user.get() ), 0 );
+    EXPECT_EQ( api.XUserCompare( raw, next.get() ), 0 );
+    EXPECT_EQ( api.XUserGetState( raw, &state ), S_OK );
+    EXPECT_EQ( state, XUserState::SignedIn );
+    api.XUserCloseHandle( raw );
+    ASSERT_EQ( xuser_duplicate_current( &raw ), S_OK );
+    EXPECT_EQ( api.XUserCompare( raw, next.get() ), 0 );
+    api.XUserCloseHandle( raw );
+}
+
+TEST_F( NexusPrivilegeRefresh, QueuedDlcMountCannotMoveToAnotherStoreAccount )
+{
+    auto packages = static_cast<IXPackageImpl4 *>( GetPackageInterface() );
+    XTaskQueueHandle queue{};
+    ASSERT_EQ( x_threading_impl->XTaskQueueCreate( XTaskQueueDispatchMode::Manual, XTaskQueueDispatchMode::Manual, &queue ), S_OK );
+    // Absent package: the unchanged account reaches resolution, whereas an
+    // intervening Store change must stop before any package or rights lookup.
+    for ( bool change : { false, true } )
+    {
+        XAsyncBlock async{};
+        async.queue = queue;
+        ASSERT_EQ( packages->XPackageMountWithUiAsync( "11223344556677889900112233445566", &async ), S_OK );
+        if ( change ) transport.xml.replace( transport.xml.find( "fedcba9876543210" ), 16, "0123456789abcdef" );
+        ASSERT_NO_FATAL_FAILURE( SignIn( transport, next ) );
+        ASSERT_TRUE( x_threading_impl->XTaskQueueDispatch( queue, XTaskQueuePort::Work, 5000 ) );
+        const HRESULT expected = change ? E_ACCESSDENIED : E_GAMEPACKAGE_NO_PACKAGE_IDENTIFIER;
+        EXPECT_EQ( x_threading_impl->XAsyncGetStatus( &async, TRUE ), expected );
+        XPackageMountHandle mount{};
+        EXPECT_EQ( packages->XPackageMountWithUiResult( &async, &mount ), expected );
+        EXPECT_FALSE( mount );
+    }
+    x_threading_impl->XTaskQueueCloseHandle( queue );
+}
+
+TEST_F( NexusPrivilegeRefresh, StoreChangeDoesNotMoveThePlayersLocalSave )
+{
+    XUserImpl api( transport );
+    XUserLocalId first{}, id{};
+    ASSERT_EQ( api.XUserGetLocalId( user.get(), &first ), S_OK );
+    ASSERT_FALSE( api.XUserIsStoreUser( user.get() ) );
+    ASSERT_TRUE( SetEnvironmentVariableA( "XODUS_SAVE_SYNC", "none" ) );
+    GUID unique{};
+    ASSERT_EQ( CoCreateGuid( &unique ), S_OK );
+    WCHAR wide[40]{};
+    char scid[40]{};
+    ASSERT_GT( StringFromGUID2( unique, wide, 40 ), 0 );
+    ASSERT_EQ( WideCharToMultiByte( CP_UTF8, 0, wide + 1, 36, scid, 39, nullptr, nullptr ), 36 );
+    IXGameSaveImpl *save{};
+    ASSERT_EQ( QueryApiImpl( CLSID_XGameSaveImpl, IID_IXGameSaveImpl, (void **)&save ), S_OK );
+    auto visit = [&]( XUserLocalId local, bool write, UINT32 expected ) {
+        XUserHandle player{};
+        ASSERT_EQ( api.XUserFindUserByLocalId( local, &player ), S_OK );
+        XAsyncBlock async{};
+        ASSERT_EQ( save->XGameSaveInitializeProviderAsync( player, scid, FALSE, &async ), S_OK );
+        api.XUserCloseHandle( player );
+        ASSERT_EQ( x_threading_impl->XAsyncGetStatus( &async, TRUE ), S_OK );
+        XGameSaveProviderHandle provider{};
+        ASSERT_EQ( save->XGameSaveInitializeProviderResult( &async, &provider ), S_OK );
+        XGameSaveContainerHandle container{};
+        ASSERT_EQ( save->XGameSaveCreateContainer( provider, "Slot", &container ), S_OK );
+        BYTE bytes[] = { 17, 26, 42 };
+        if ( write )
+        {
+            XGameSaveUpdateHandle update{};
+            ASSERT_EQ( save->XGameSaveCreateUpdate( container, "Fixture", &update ), S_OK );
+            ASSERT_EQ( save->XGameSaveSubmitBlobWrite( update, "slot.dat", bytes, sizeof( bytes ) ), S_OK );
+            ASSERT_EQ( save->XGameSaveSubmitUpdate( update ), S_OK );
+            save->XGameSaveCloseUpdate( update );
+        }
+        alignas( XGameSaveBlob ) BYTE buffer[512]{};
+        auto blob = reinterpret_cast<XGameSaveBlob *>( buffer );
+        UINT32 count = 0;
+        ASSERT_EQ( save->XGameSaveReadBlobData( container, nullptr, &count, sizeof( buffer ), blob ), S_OK );
+        EXPECT_EQ( count, expected );
+        if ( count == 1 )
+        {
+            EXPECT_EQ( blob->info.size, sizeof( bytes ) );
+            EXPECT_EQ( memcmp( blob->data, bytes, sizeof( bytes ) ), 0 );
+        }
+        save->XGameSaveCloseContainer( container );
+        save->XGameSaveCloseProvider( provider );
+    };
+    ASSERT_NO_FATAL_FAILURE( visit( first, true, 1 ) );
+    transport.xml.replace( transport.xml.find( "fedcba9876543210" ), 16, "0123456789abcdef" );
+    ASSERT_NO_FATAL_FAILURE( SignIn( transport, next ) );
+    EXPECT_TRUE( api.XUserIsStoreUser( next.get() ) );
+    EXPECT_FALSE( xuser_is_current_user( user.get() ) ); // No stale credential reuse.
+    XUserState state{};
+    ASSERT_EQ( api.XUserGetState( user.get(), &state ), S_OK );
+    EXPECT_EQ( state, XUserState::SignedIn );
+    ASSERT_EQ( api.XUserGetLocalId( next.get(), &id ), S_OK );
+    EXPECT_EQ( id.value, first.value );
+    ASSERT_NO_FATAL_FAILURE( visit( first, false, 1 ) );
+    nextTransport.xid = nextTransport.claimXid = "2234567890123456";
+    nextTransport.xml = transport.xml;
+    nextTransport.xml.replace( nextTransport.xml.find( "0123456789ABCDEF" ), 16, "1123456789ABCDEF" );
+    ASSERT_NO_FATAL_FAILURE( SignIn( nextTransport, next ) );
+    EXPECT_FALSE( api.XUserIsStoreUser( next.get() ) );
+    ASSERT_EQ( api.XUserGetLocalId( next.get(), &id ), S_OK );
+    EXPECT_NE( id.value, first.value );
+    ASSERT_NO_FATAL_FAILURE( visit( id, false, 0 ) );
+    save->Release();
 }
 
 TEST_F( NexusPrivilegeRefresh, SlowSameRequestDoesNotBlockFreshChecksAndPublishesRevocation )
@@ -982,6 +1189,53 @@ TEST_F( NexusPrivilegeRefresh, ReplacementStopsInflightWorkAndShutdownStopsQueue
     EXPECT_EQ( nextTransport.rawCalls, 1u );
 }
 
+TEST_F( NexusPrivilegeRefresh, RepeatedSignInOfSameAccountKeepsEarlierHandleValidForPrivilegeResolution )
+{
+    ASSERT_NO_FATAL_FAILURE( SignIn( transport, next ) );
+    ASSERT_NE( user.get(), next.get() );
+    EXPECT_TRUE( xuser_is_current_user( user.get() ) );
+    EXPECT_TRUE( xuser_is_current_user( next.get() ) );
+
+    XUserImpl api( transport );
+    IXThreadingImpl *threads = nullptr;
+    ASSERT_EQ(
+        QueryApiImpl( CLSID_XThreadingImpl, __uuidof( IXThreadingImpl ), reinterpret_cast<void **>( &threads ) ),
+        S_OK );
+
+    XAsyncBlock resolve{};
+    ASSERT_EQ( api.XUserResolvePrivilegeWithUiAsync( user.get(), XUserPrivilegeOptions::AllUsers,
+                                                     XUserPrivilege::Multiplayer, &resolve ),
+               S_OK );
+    EXPECT_EQ( threads->XAsyncGetStatus( &resolve, TRUE ), S_OK );
+    EXPECT_EQ( api.XUserResolvePrivilegeWithUiResult( &resolve ), S_OK );
+
+    auto forged = CreateUser( transport );
+    forged->xuid = user->xuid;
+    memcpy( forged->xbox_msa_id, user->xbox_msa_id, sizeof( forged->xbox_msa_id ) );
+    memcpy( forged->store_msa_id, user->store_msa_id, sizeof( forged->store_msa_id ) );
+    forged->initDone = 1;
+    forged->initResult = S_OK;
+    EXPECT_FALSE( xuser_is_current_user( forged.get() ) );
+    XAsyncBlock rejected{};
+    EXPECT_EQ( api.XUserResolvePrivilegeWithUiAsync( forged.get(), XUserPrivilegeOptions::AllUsers,
+                                                     XUserPrivilege::Multiplayer, &rejected ),
+               E_INVALIDARG );
+
+    nextTransport.xid = nextTransport.claimXid = "2234567890123456";
+    User other;
+    ASSERT_NO_FATAL_FAILURE( SignIn( nextTransport, other ) );
+    EXPECT_FALSE( xuser_is_current_user( user.get() ) );
+    EXPECT_FALSE( xuser_is_current_user( next.get() ) );
+    EXPECT_TRUE( xuser_is_current_user( other.get() ) );
+    XAsyncBlock superseded{};
+    EXPECT_EQ( api.XUserResolvePrivilegeWithUiAsync( user.get(), XUserPrivilegeOptions::AllUsers,
+                                                     XUserPrivilege::Multiplayer, &superseded ),
+               E_INVALIDARG );
+    other->StopPrivilegeRefresh();
+    EXPECT_TRUE( wait_privilege_refresh( *other ) );
+    threads->Release();
+}
+
 TEST_F( NexusPrivilegeRefresh, InvitationIdentityRequiresLiveSameAccountOnline )
 {
     EXPECT_TRUE( xuser_is_current_account( user.get() ) );
@@ -1010,6 +1264,154 @@ TEST_F( NexusPrivilegeRefresh, InvitationIdentityRequiresLiveSameAccountOnline )
     ASSERT_NO_FATAL_FAILURE( SignIn( nextTransport, next ) );
     EXPECT_FALSE( xuser_is_current_account( user.get() ) );
     EXPECT_TRUE( xuser_is_current_account( next.get() ) );
+}
+
+TEST_F( NexusPrivilegeRefresh, QueuedPrivilegeResolutionSurvivesSameAccountRefresh )
+{
+    XUserImpl api( transport );
+    ManualResolve run;
+    ASSERT_EQ( run.Start( api, user.get() ), S_OK );
+    EXPECT_EQ( run.threads->XAsyncGetStatus( &run.async, FALSE ), E_PENDING );
+
+    ASSERT_NO_FATAL_FAILURE( SignIn( transport, next ) );
+    EXPECT_TRUE( xuser_is_current_user( user.get() ) );
+    ASSERT_TRUE( run.threads->XTaskQueueDispatch( run.queue, XTaskQueuePort::Work, 5000 ) );
+    EXPECT_EQ( wait_privilege_result( run.threads, api, &run.async ), S_OK );
+    EXPECT_GT( transport.rawCalls.load(), 0u );
+}
+
+TEST_F( NexusPrivilegeRefresh, QueuedPrivilegeResolutionFailsClosedAfterAccountSwitch )
+{
+    XUserImpl api( transport );
+    ManualResolve run;
+    ASSERT_EQ( run.Start( api, user.get() ), S_OK );
+    EXPECT_EQ( run.threads->XAsyncGetStatus( &run.async, FALSE ), E_PENDING );
+    const auto rawBefore = transport.rawCalls.load();
+
+    nextTransport.xid = nextTransport.claimXid = "2234567890123456";
+    User other;
+    ASSERT_NO_FATAL_FAILURE( SignIn( nextTransport, other ) );
+    EXPECT_FALSE( xuser_is_current_user( user.get() ) );
+    ASSERT_TRUE( run.threads->XTaskQueueDispatch( run.queue, XTaskQueuePort::Work, 5000 ) );
+    EXPECT_EQ( wait_privilege_result( run.threads, api, &run.async ), E_INVALIDARG );
+    EXPECT_EQ( transport.rawCalls.load(), rawBefore );
+
+    other->StopPrivilegeRefresh();
+    EXPECT_TRUE( wait_privilege_refresh( *other ) );
+}
+
+TEST_F( NexusPrivilegeRefresh, InFlightPrivilegeResolutionFailsClosedWhenAccountSwitches )
+{
+    transport.holdAuthorizationReplyOnCall = transport.rawCalls.load() + 1;
+    XUserImpl api( transport );
+    ManualResolve run;
+    ASSERT_EQ( run.Start( api, user.get() ), S_OK );
+    ASSERT_TRUE( run.threads->XTaskQueueDispatch( run.queue, XTaskQueuePort::Work, 5000 ) );
+    ASSERT_EQ( WaitForSingleObject( transport.authorizationEntered, 5000 ), WAIT_OBJECT_0 );
+
+    nextTransport.xid = nextTransport.claimXid = "2234567890123456";
+    User other;
+    ASSERT_NO_FATAL_FAILURE( SignIn( nextTransport, other ) );
+    EXPECT_FALSE( xuser_is_current_user( user.get() ) );
+    SetEvent( transport.authorizationContinue );
+    EXPECT_EQ( wait_privilege_result( run.threads, api, &run.async ), E_INVALIDARG );
+
+    other->StopPrivilegeRefresh();
+    EXPECT_TRUE( wait_privilege_refresh( *other ) );
+}
+
+TEST_F( NexusPrivilegeRefresh, ResolveRetriesAreFencedAfterAccountSwitch )
+{
+    transport.xstsStatuses = { 503, 200 };
+    transport.holdAuthorizationReplyOnCall = transport.rawCalls.load() + 1;
+    XUserImpl api( transport );
+    ManualResolve run;
+    ASSERT_EQ( run.Start( api, user.get() ), S_OK );
+    ASSERT_TRUE( run.threads->XTaskQueueDispatch( run.queue, XTaskQueuePort::Work, 5000 ) );
+    ASSERT_EQ( WaitForSingleObject( transport.authorizationEntered, 5000 ), WAIT_OBJECT_0 );
+
+    nextTransport.xid = nextTransport.claimXid = "2234567890123456";
+    User other;
+    ASSERT_NO_FATAL_FAILURE( SignIn( nextTransport, other ) );
+    EXPECT_FALSE( xuser_is_current_user( user.get() ) );
+    SetEvent( transport.authorizationContinue );
+    EXPECT_EQ( wait_privilege_result( run.threads, api, &run.async ), E_INVALIDARG );
+    EXPECT_EQ( transport.rawCalls.load(), 1u );
+
+    other->StopPrivilegeRefresh();
+    EXPECT_TRUE( wait_privilege_refresh( *other ) );
+}
+
+TEST_F( NexusPrivilegeRefresh, ResolveRetriesSurviveSameAccountRefresh )
+{
+    transport.xstsStatuses = { 503, 200 };
+    transport.holdAuthorizationReplyOnCall = transport.rawCalls.load() + 1;
+    XUserImpl api( transport );
+    ManualResolve run;
+    ASSERT_EQ( run.Start( api, user.get() ), S_OK );
+    ASSERT_TRUE( run.threads->XTaskQueueDispatch( run.queue, XTaskQueuePort::Work, 5000 ) );
+    ASSERT_EQ( WaitForSingleObject( transport.authorizationEntered, 5000 ), WAIT_OBJECT_0 );
+
+    ASSERT_NO_FATAL_FAILURE( SignIn( transport, next ) );
+    EXPECT_TRUE( xuser_is_current_user( user.get() ) );
+    SetEvent( transport.authorizationContinue );
+    EXPECT_EQ( wait_privilege_result( run.threads, api, &run.async ), S_OK );
+    EXPECT_EQ( transport.rawCalls.load(), 2u );
+}
+
+TEST_F( NexusPrivilegeRefresh, ResolveStaleDenialFailsClosed )
+{
+    transport.privilegeText = "209";
+    transport.holdAuthorizationReplyOnCall = transport.rawCalls.load() + 1;
+    XUserImpl api( transport );
+    ManualResolve run;
+    ASSERT_EQ( run.Start( api, user.get() ), S_OK );
+    ASSERT_TRUE( run.threads->XTaskQueueDispatch( run.queue, XTaskQueuePort::Work, 5000 ) );
+    ASSERT_EQ( WaitForSingleObject( transport.authorizationEntered, 5000 ), WAIT_OBJECT_0 );
+
+    nextTransport.xid = nextTransport.claimXid = "2234567890123456";
+    User other;
+    ASSERT_NO_FATAL_FAILURE( SignIn( nextTransport, other ) );
+    EXPECT_FALSE( xuser_is_current_user( user.get() ) );
+    SetEvent( transport.authorizationContinue );
+    EXPECT_EQ( wait_privilege_result( run.threads, api, &run.async ), E_INVALIDARG );
+    EXPECT_EQ( transport.rawCalls.load(), 1u );
+
+    other->StopPrivilegeRefresh();
+    EXPECT_TRUE( wait_privilege_refresh( *other ) );
+}
+
+TEST_F( NexusPrivilegeRefresh, ResolveStaleTransportFailureFailsClosed )
+{
+    transport.blockAuthorization = true;
+    transport.refuseAuthorization = true;
+    XUserImpl api( transport );
+    ManualResolve run;
+    ASSERT_EQ( run.Start( api, user.get() ), S_OK );
+    ASSERT_TRUE( run.threads->XTaskQueueDispatch( run.queue, XTaskQueuePort::Work, 5000 ) );
+    ASSERT_EQ( WaitForSingleObject( transport.authorizationEntered, 5000 ), WAIT_OBJECT_0 );
+
+    nextTransport.xid = nextTransport.claimXid = "2234567890123456";
+    User other;
+    ASSERT_NO_FATAL_FAILURE( SignIn( nextTransport, other ) );
+    EXPECT_FALSE( xuser_is_current_user( user.get() ) );
+    SetEvent( transport.authorizationContinue );
+    EXPECT_EQ( wait_privilege_result( run.threads, api, &run.async ), E_INVALIDARG );
+    EXPECT_EQ( transport.rawCalls.load(), 1u );
+
+    other->StopPrivilegeRefresh();
+    EXPECT_TRUE( wait_privilege_refresh( *other ) );
+}
+
+TEST_F( NexusPrivilegeRefresh, ResolveDenialOnCurrentHandleStaysDenied )
+{
+    transport.privilegeText = "209";
+    XUserImpl api( transport );
+    ManualResolve run;
+    ASSERT_EQ( run.Start( api, user.get() ), S_OK );
+    ASSERT_TRUE( run.threads->XTaskQueueDispatch( run.queue, XTaskQueuePort::Work, 5000 ) );
+    EXPECT_EQ( wait_privilege_result( run.threads, api, &run.async ), E_GAMEUSER_FAILED_TO_RESOLVE );
+    EXPECT_EQ( transport.rawCalls.load(), 1u );
 }
 
 TEST( NexusAuthentication, StoreUserRequiresActualMatchingMsaMetadata )
@@ -1392,6 +1794,21 @@ TEST( NexusAuthentication, PublicTokenProvidersRejectMissingArgumentsBeforeReadi
     EXPECT_EQ( user->ref, 1 );
 }
 
+TEST( NexusAuthentication, NoDeviceBindingWithoutSignedInUser )
+{
+    SyntheticTransport transport;
+    XUserImpl api( transport );
+    APP_LOCAL_DEVICE_ID device{};
+    XUserHandle user = reinterpret_cast<XUserHandle>( 1 );
+    EXPECT_EQ( api.XUserFindForDevice( &device, &user ), E_GAMEUSER_USER_NOT_FOUND );
+    EXPECT_EQ( user, nullptr );
+    EXPECT_EQ( api.XUserFindForDevice( nullptr, &user ), E_INVALIDARG );
+    EXPECT_EQ( api.XUserFindForDevice( &device, nullptr ), E_INVALIDARG );
+    char tag[16]{};
+    EXPECT_EQ( api.XUserGetGamertag( nullptr, XUserGamertagComponent::Classic, sizeof( tag ), tag, nullptr ), E_INVALIDARG );
+    EXPECT_EQ( transport.backendCalls + transport.httpCalls + transport.rawCalls, 0u );
+}
+
 TEST( NexusAuthentication, PublicTokenResultsAreTerminatedRetryableAndEncodingBound )
 {
     Apartment apartment;
@@ -1431,6 +1848,14 @@ TEST( NexusAuthentication, PublicTokenResultsAreTerminatedRetryableAndEncodingBo
             ASSERT_EQ( threads->XAsyncGetStatus( &block, TRUE ), S_OK );
             SIZE_T size = 0, used = 99;
             ASSERT_EQ( threads->XAsyncGetResultSize( &block, &size ), S_OK );
+            SIZE_T typed = 123;
+            EXPECT_EQ( wide ? api.XUserGetTokenAndSignatureResultSize( &block, &typed )
+                            : api.XUserGetTokenAndSignatureUtf16ResultSize( &block, &typed ), E_INVALIDARG );
+            EXPECT_EQ( typed, 0u );
+            EXPECT_EQ( api.XUserGetGamerPictureResultSize( &block, &typed ), E_INVALIDARG );
+            EXPECT_EQ( wide ? api.XUserGetTokenAndSignatureUtf16ResultSize( &block, &typed )
+                            : api.XUserGetTokenAndSignatureResultSize( &block, &typed ), S_OK );
+            EXPECT_EQ( typed, size );
             std::vector<BYTE> bytes( size + 16, 0x7f );
             if ( wide )
             {

@@ -15,6 +15,18 @@
 static const char associated_identity{};
 static const char associated_store_identity{};
 
+/* Related IDs select a public listing only. Neither the title configuration
+ * nor launcher discovery may change the parent of a receipt request. */
+static bool associated_known_root( const char *id )
+{
+    const char *current = GetStoreProductId();
+    if ( !entitled_id( current ) || !entitled_id( id ) ) return false;
+    if ( !strcmp( id, current ) ) return true;
+    for ( UINT32 i = 0; i < entitled_related_count; ++i )
+        if ( !strcmp( id, entitled_related[i] ) ) return true;
+    return false;
+}
+
 static HRESULT associated_id_at( IJsonArray *array, UINT32 index, char out[13] )
 {
     HSTRING value = NULL;
@@ -145,7 +157,7 @@ static HRESULT associated_fetch( const char *request, LONG *canceled, struct ent
     parent = entitled_text( root, "ParentProductId" );
     market = entitled_text( root, "Market" );
     language = entitled_text( root, "Language" );
-    if ( !parent || !entitled_id( parent ) || strcmp( parent, GetStoreProductId() ) || !market ||
+    if ( !associated_known_root( parent ) || !market ||
          strlen( market ) != 2 || !language || !language[0] ||
          FAILED( entitled_uint( root, "ProductKinds", &kinds ) ) || !kinds || ( kinds & ~31 ) )
         goto done;
@@ -313,7 +325,7 @@ static HRESULT associated_fetch( const char *request, LONG *canceled, struct ent
         }
         xmlDocSetRootElement( license_doc, license_root );
         snprintf( kind_text, sizeof( kind_text ), "%u", (UINT32)kinds );
-        if ( !xmlNewTextChild( license_root, NULL, BAD_CAST "ParentProductId", BAD_CAST parent ) ||
+        if ( !xmlNewTextChild( license_root, NULL, BAD_CAST "ParentProductId", BAD_CAST GetStoreProductId() ) ||
              !xmlNewTextChild( license_root, NULL, BAD_CAST "ProductKinds", BAD_CAST kind_text ) ||
              !xmlNewTextChild( license_root, NULL, BAD_CAST "Market", BAD_CAST market ) ||
              !xmlNewTextChild( license_root, NULL, BAD_CAST "Language", BAD_CAST language ) )
@@ -377,13 +389,12 @@ static HRESULT associated_begin( XStoreContextHandle store, const char *target, 
     if ( FAILED( hr ) ) return hr;
     if ( !entitled_id( GetStoreProductId() ) ) return E_GAME_MISSING_GAME_CONFIG;
     const char *parent = target ? target : GetStoreProductId();
-    if ( strcmp( parent, GetStoreProductId() ) ) return E_NOTIMPL;
+    if ( !associated_known_root( parent ) ) return E_NOTIMPL;
     char language[128] = "en-US", market[16] = "US", number[16];
-    WCHAR locale[85], country[16];
+    WCHAR locale[85];
     if ( GetUserDefaultLocaleName( locale, ARRAY_SIZE( locale ) ) )
         WideCharToMultiByte( CP_UTF8, 0, locale, -1, language, sizeof( language ), NULL, NULL );
-    if ( GetLocaleInfoEx( LOCALE_NAME_USER_DEFAULT, LOCALE_SISO3166CTRYNAME, country, ARRAY_SIZE( country ) ) )
-        WideCharToMultiByte( CP_UTF8, 0, country, -1, market, sizeof( market ), NULL, NULL );
+    if ( FAILED( store_market( market ) ) ) return E_INVALIDARG;
     xmlDocPtr doc = xmlNewDoc( BAD_CAST "1.0" );
     if ( !doc ) return E_OUTOFMEMORY;
     xmlNodePtr root = xmlNewNode( NULL, BAD_CAST "Request" );

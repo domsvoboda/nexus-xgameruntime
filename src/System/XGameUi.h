@@ -100,3 +100,4 @@ public:
     HRESULT WINAPI XGameUiSetErrorDialogUiResponse( XGameUiCallbackHandle callbackHandle ) override;
 };
 IUnknown *GetGameUiInterface() noexcept;
+void ResetCustomDialogs() noexcept;

@@ -22,6 +22,8 @@
 #include <libxml/parser.h>
 #include <libxml/tree.h>
 #include "XStore.h"
+#include "XSystem.h"
+#include "Threading/SizedResult.h"
 #include "XPackage.h"
 #include "../Runtime/Configuration.h"
 #include "../Runtime/DlcDiagnostics.h"
@@ -35,8 +37,16 @@ static const char *GetStoreProductId();
 #include "Store/PackageLicense.h"
 #include "Store/CanAcquireLicense.h"
 #include "Store/AddonLicense.h"
+#include "Store/PackageUpdates.h"
+#include "Store/Results.h"
 #include "Store/StoreContext.h"
 #include "Store/StoreContextLicense.h"
+
+bool nexus::IsStoreContext( XSystemHandle handle ) noexcept
+{
+    UINT64 id;
+    return SUCCEEDED( entitled_store_user( static_cast<XStoreContextHandle>( handle ), &id ) );
+}
 
 void xstore_prefetch_start( void )
 {
@@ -46,6 +56,8 @@ void xstore_prefetch_start( void )
 HRESULT WINAPI XStoreImpl::XStoreCreateContext( const XUserHandle user, XStoreContextHandle *storeContextHandle )
 {
     HRESULT hr = entitled_store_create( user, storeContextHandle );
+    if ( SUCCEEDED( hr ) ) nexus::ObserveHandle( *storeContextHandle, XSystemHandleType::StoreContext,
+                                                XSystemHandleCallbackReason::Created );
     if ( SUCCEEDED( hr ) ) xstore_prefetch_start();
     NEXUS_STORE_META( 20, hr, ( user ? 1 : 0 ) | ( storeContextHandle ? 2 : 0 ), NULL );
     return hr;
@@ -53,7 +65,9 @@ HRESULT WINAPI XStoreImpl::XStoreCreateContext( const XUserHandle user, XStoreCo
 
 void WINAPI XStoreImpl::XStoreCloseContextHandle( XStoreContextHandle storeContextHandle )
 {
-    entitled_store_close( storeContextHandle );
+    entitled_store_close( storeContextHandle, []( XStoreContextHandle handle ) {
+        nexus::ObserveHandle( handle, XSystemHandleType::StoreContext, XSystemHandleCallbackReason::Destroyed );
+    } );
 }
 
 HRESULT WINAPI XStoreImpl::XStoreQueryAssociatedProductsAsync( const XStoreContextHandle storeContextHandle,
@@ -161,10 +175,16 @@ void WINAPI XStoreImpl::XStoreCloseProductsQueryHandle( XStoreProductQueryHandle
     entitled_page_close( productQueryHandle );
 }
 
-HRESULT WINAPI XStoreImpl::XStoreAcquireLicenseForPackageAsync( const XStoreProductQueryHandle productQueryHandle,
+HRESULT WINAPI XStoreImpl::XStoreAcquireLicenseForPackageAsync( const XStoreContextHandle storeContextHandle,
                                                                 const char *packageIdentifier, XAsyncBlock *async )
 {
-    HRESULT hr = package_license_begin( ( XStoreContextHandle )productQueryHandle, packageIdentifier, async );
+    return xstore_acquire_package_license( storeContextHandle, packageIdentifier, async, 0 );
+}
+
+HRESULT xstore_acquire_package_license( XStoreContextHandle store, const char *identifier, XAsyncBlock *async,
+                                       UINT64 expected_epoch )
+{
+    HRESULT hr = package_license_begin( store, identifier, async, expected_epoch );
     xodus_store_license_note( "store-package-license-begin", hr );
     nexus_dlc_diagnostic( NEXUS_DLC_STAGE_ACQUIRE_BEGIN, hr, 0 );
     return hr;
@@ -272,8 +292,7 @@ HRESULT WINAPI XStoreImpl::XStoreQueryConsumableBalanceRemainingAsync( const XSt
 HRESULT WINAPI XStoreImpl::XStoreQueryConsumableBalanceRemainingResult( XAsyncBlock *async,
                                                                         XStoreConsumableResult *consumableResult )
 {
-    ( void )0;
-    return E_NOTIMPL;
+    return store_result::read( async, &store_result::balance, 1, consumableResult, true );
 }
 
 HRESULT WINAPI XStoreImpl::XStoreReportConsumableFulfillmentAsync( const XStoreContextHandle storeContextHandle,
@@ -287,8 +306,7 @@ HRESULT WINAPI XStoreImpl::XStoreReportConsumableFulfillmentAsync( const XStoreC
 HRESULT WINAPI XStoreImpl::XStoreReportConsumableFulfillmentResult( XAsyncBlock *async,
                                                                     XStoreConsumableResult *consumableResult )
 {
-    ( void )0;
-    return E_NOTIMPL;
+    return store_result::read( async, &store_result::fulfillment, 1, consumableResult, true );
 }
 
 struct user_store_id_context
@@ -436,13 +454,8 @@ static HRESULT user_store_id_begin( const XStoreContextHandle storeContextHandle
 
 static HRESULT user_store_id_result_size( XAsyncBlock *async, SIZE_T *size )
 {
-    IXThreadingImpl *threading;
-    HRESULT hr;
-    if ( !async || !size ) return E_INVALIDARG;
-    if ( FAILED( hr = QueryApiImpl( CLSID_XThreadingImpl, IID_IXThreadingImpl, ( void ** )&threading ) ) ) return hr;
-    hr = ( threading )->XAsyncGetResultSize( async, size );
-    ( threading )->Release();
-    return hr;
+    if ( size ) *size = 0;
+    return nexus::GetAsyncResultSizeForIdentity( async, &user_store_id_identity, size );
 }
 
 static HRESULT user_store_id_result( XAsyncBlock *async, SIZE_T size, char *result )
@@ -451,7 +464,7 @@ static HRESULT user_store_id_result( XAsyncBlock *async, SIZE_T size, char *resu
     HRESULT hr;
     if ( !async || !result ) return E_INVALIDARG;
     if ( FAILED( hr = QueryApiImpl( CLSID_XThreadingImpl, IID_IXThreadingImpl, ( void ** )&threading ) ) ) return hr;
-    hr = ( threading )->XAsyncGetResult( async, &user_store_id_identity, size, result, NULL );
+    hr = nexus::ReadSizedResult( threading, async, &user_store_id_identity, size, result, nullptr );
     ( threading )->Release();
     return hr;
 }
@@ -593,13 +606,9 @@ error:
 
 HRESULT WINAPI XStoreImpl::XStoreQueryLicenseTokenResultSize( XAsyncBlock *async, SIZE_T *size )
 {
-    IXThreadingImpl *threading;
-    HRESULT hr;
-    if ( !async || !size ) return E_INVALIDARG;
-    if ( FAILED( hr = QueryApiImpl( CLSID_XThreadingImpl, IID_IXThreadingImpl, ( void ** )&threading ) ) ) return hr;
-    hr = ( threading )->XAsyncGetResultSize( async, size );
+    if ( size ) *size = 0;
+    HRESULT hr = nexus::GetAsyncResultSizeForIdentity( async, &store_license_identity, size );
     xodus_store_license_note( "store-license-size", hr );
-    ( threading )->Release();
     return hr;
 }
 
@@ -609,7 +618,7 @@ HRESULT WINAPI XStoreImpl::XStoreQueryLicenseTokenResult( XAsyncBlock *async, SI
     HRESULT hr;
     if ( !async || !result ) return E_INVALIDARG;
     if ( FAILED( hr = QueryApiImpl( CLSID_XThreadingImpl, IID_IXThreadingImpl, ( void ** )&threading ) ) ) return hr;
-    hr = ( threading )->XAsyncGetResult( async, &store_license_identity, size, result, NULL );
+    hr = nexus::ReadSizedResult( threading, async, &store_license_identity, size, result, nullptr );
     xodus_store_license_note( "store-license-result", hr );
     ( threading )->Release();
     return hr;
@@ -640,8 +649,7 @@ HRESULT WINAPI XStoreImpl::XStoreShowPurchaseUIAsync( const XStoreContextHandle 
 
 HRESULT WINAPI XStoreImpl::XStoreShowPurchaseUIResult( XAsyncBlock *async )
 {
-    ( void )0;
-    return E_NOTIMPL;
+    return store_result::status( async, &store_result::purchase );
 }
 
 HRESULT WINAPI XStoreImpl::XStoreShowRateAndReviewUIAsync( const XStoreContextHandle storeContextHandle,
@@ -653,8 +661,7 @@ HRESULT WINAPI XStoreImpl::XStoreShowRateAndReviewUIAsync( const XStoreContextHa
 
 HRESULT WINAPI XStoreImpl::XStoreShowRateAndReviewUIResult( XAsyncBlock *async, XStoreRateAndReviewResult *result )
 {
-    ( void )0;
-    return E_NOTIMPL;
+    return store_result::read( async, &store_result::review, 1, result, true );
 }
 
 HRESULT WINAPI XStoreImpl::XStoreShowRedeemTokenUIAsync( const XStoreContextHandle storeContextHandle,
@@ -668,162 +675,34 @@ HRESULT WINAPI XStoreImpl::XStoreShowRedeemTokenUIAsync( const XStoreContextHand
 
 HRESULT WINAPI XStoreImpl::XStoreShowRedeemTokenUIResult( XAsyncBlock *async )
 {
-    ( void )0;
-    return E_NOTIMPL;
+    return store_result::status( async, &store_result::redeem );
 }
 
-static const char store_updates_identity[] = "XStorePackageUpdates";
-
-struct store_updates_context
-{
-    LONG refs;
-    char request[256];
-    BOOL package_found;
-    IXThreadingImpl *threading;
-    XAsyncBlock *async;
-};
-
-static void store_updates_release( struct store_updates_context *context )
-{
-    if ( !InterlockedDecrement( &context->refs ) )
-    {
-        ( context->threading )->Release();
-        free( context );
-    }
-}
-
-static BOOLEAN WINAPI store_updates_package( void *arg, const XPackageDetails *details )
-{
-    store_updates_context *context = static_cast<store_updates_context *>( arg );
-    SIZE_T i;
-    if ( !details->storeId || strlen( details->storeId ) != 12 || context->package_found ) return FALSE;
-    for ( i = 0; i < 12; ++i )
-        if ( !( ( details->storeId[i] >= 'A' && details->storeId[i] <= 'Z' ) ||
-                ( details->storeId[i] >= 'a' && details->storeId[i] <= 'z' ) ||
-                ( details->storeId[i] >= '0' && details->storeId[i] <= '9' ) ) )
-            return FALSE;
-    snprintf( context->request, sizeof( context->request ),
-              "<Request><ProductId>%s</ProductId><InstalledVersion>%u.%u.%u.%u</InstalledVersion></Request>",
-              details->storeId, details->version.major, details->version.minor, details->version.build,
-              details->version.revision );
-    context->package_found = TRUE;
-    return FALSE; /* One installed package is exposed by this runtime. */
-}
-
-static xmlNodePtr store_updates_child( xmlNodePtr root, const char *name )
-{
-    xmlNodePtr child;
-    for ( child = root ? root->children : NULL; child; child = child->next )
-        if ( child->type == XML_ELEMENT_NODE && !strcmp( ( char * )child->name, name ) ) return child;
-    return NULL;
-}
-
-static HRESULT store_updates_response( const char *response, UINT16 size )
-{
-    xmlDocPtr document;
-    xmlNodePtr root;
-    xmlChar *value;
-    char *end;
-    HRESULT hr = E_FAIL;
-    if ( !( document = xmlReadMemory( response, size, NULL, NULL,
-                                      XML_PARSE_NONET | XML_PARSE_NOERROR | XML_PARSE_NOWARNING ) ) )
-        return E_FAIL;
-    root = xmlDocGetRootElement( document );
-    if ( !( value = xmlNodeGetContent( store_updates_child( root, "HResult" ) ) ) ) goto done;
-    hr = strtoul( ( char * )value, &end, 10 );
-    if ( end == ( char * )value || *end ) hr = E_FAIL;
-    xmlFree( value );
-    if ( FAILED( hr ) ) goto done;
-    hr = E_FAIL;
-    if ( !( value = xmlNodeGetContent( store_updates_child( root, "Checked" ) ) ) ) goto done;
-    if ( strcmp( ( char * )value, "true" ) )
-    {
-        xmlFree( value );
-        goto done;
-    }
-    xmlFree( value );
-    if ( !( value = xmlNodeGetContent( store_updates_child( root, "Count" ) ) ) ) goto done;
-    if ( !strcmp( ( char * )value, "0" ) ) hr = S_OK;
-    xmlFree( value );
-done:
-    xmlFreeDoc( document );
-    return hr;
-}
-
-static DWORD WINAPI XStorePackageUpdatesWorker( void *arg )
-{
-    store_updates_context *context = static_cast<store_updates_context *>( arg );
-    IXThreadingImpl *threading = context->threading;
-    XAsyncBlock *async = context->async;
-    char *response = NULL;
-    UINT16 size = 0;
-    HRESULT hr = xodus_store_package_updates_xml( context->request, strlen( context->request ), &response, &size );
-    if ( SUCCEEDED( hr ) ) hr = response && size ? store_updates_response( response, size ) : E_FAIL;
-    free( response );
-    ( void )0;
-    store_updates_release( context );
-    /* Completion can synchronously clean context: do not touch it afterward. */
-    ( threading )->XAsyncComplete( async, hr, 0 );
-    ( threading )->Release();
-    return 0;
-}
-
-static HRESULT WINAPI store_updates_provider( XAsyncOp op, const XAsyncProviderData *data )
-{
-    store_updates_context *context = static_cast<store_updates_context *>( data->context );
-    HANDLE worker;
-    switch ( op )
-    {
-    case XAsyncOp::Begin:
-        return ( context->threading )->XAsyncSchedule( data->async, 0 );
-    case XAsyncOp::DoWork:
-        context->async = data->async;
-        InterlockedIncrement( &context->refs );
-        ( context->threading )->AddRef();
-        if ( !( worker = CreateThread( NULL, 0, XStorePackageUpdatesWorker, context, 0, NULL ) ) )
-        {
-            HRESULT hr = HRESULT_FROM_WIN32( GetLastError() );
-            ( context->threading )->Release();
-            store_updates_release( context );
-            return hr;
-        }
-        CloseHandle( worker );
-        return E_PENDING;
-    case XAsyncOp::Cleanup:
-        store_updates_release( context );
-        break;
-    default:
-        break;
-    }
-    return S_OK;
-}
-
-HRESULT WINAPI XStoreImpl::XStoreQueryGameAndDlcPackageUpdatesAsync( const XStoreContextHandle storeContextHandle,
-                                                                     XAsyncBlock *async )
+static HRESULT store_updates_begin( XStoreContextHandle storeContextHandle, XAsyncBlock *async,
+                                    const char **ids = nullptr, SIZE_T count = 0 )
 {
     struct store_updates_context *context;
     IXPackageImpl *package;
+    UINT64 xuid, serial;
     HRESULT hr;
     ( void )0;
     if ( !storeContextHandle || !async ) return E_INVALIDARG;
+    if ( FAILED( hr = entitled_store_identity( storeContextHandle, &xuid, &serial ) ) ) return hr;
     if ( !( context = static_cast<std::remove_reference_t<decltype( context )>>( calloc( 1, sizeof( *context ) ) ) ) )
         return E_OUTOFMEMORY;
     context->refs = 1;
+    context->store = storeContextHandle;
+    context->serial = serial;
+    context->empty_selection = ids && !count;
     if ( FAILED( hr = QueryApiImpl( CLSID_XPackageImpl, IID_IXPackageImpl, ( void ** )&package ) ) ) goto error;
-    hr = ( package )->XPackageEnumeratePackages( XPackageKind::Game, XPackageEnumerationScope::ThisOnly, context,
-                                                 store_updates_package );
+    hr = ids ? store_updates_select( package, context->packages, ids, count )
+             : store_updates_collect( package, context->packages );
     ( package )->Release();
     if ( FAILED( hr ) ) goto error;
-    if ( !context->package_found )
-    {
-        hr = HRESULT_FROM_WIN32( ERROR_NOT_SUPPORTED );
-        goto error;
-    }
     if ( FAILED( hr = QueryApiImpl( CLSID_XThreadingImpl, IID_IXThreadingImpl, ( void ** )&context->threading ) ) )
         goto error;
-    hr = ( context->threading )
-             ->XAsyncBegin( async, context, store_updates_identity, "XStoreQueryGameAndDlcPackageUpdatesAsync",
-                            store_updates_provider );
+    hr = context->threading->XAsyncBegin( async, context, ids ? &store_result::selected_updates : store_updates_identity,
+        ids ? "XStoreQueryPackageUpdatesAsync" : "XStoreQueryGameAndDlcPackageUpdatesAsync", store_updates_provider );
     if ( SUCCEEDED( hr ) ) return hr;
     ( context->threading )->Release();
 error:
@@ -831,31 +710,21 @@ error:
     return hr;
 }
 
+HRESULT WINAPI XStoreImpl::XStoreQueryGameAndDlcPackageUpdatesAsync( const XStoreContextHandle storeContextHandle,
+                                                                     XAsyncBlock *async )
+{
+    return store_updates_begin( storeContextHandle, async );
+}
+
 HRESULT WINAPI XStoreImpl::XStoreQueryGameAndDlcPackageUpdatesResultCount( XAsyncBlock *async, UINT32 *count )
 {
-    IXThreadingImpl *threading;
-    SIZE_T size;
-    HRESULT hr;
-    ( void )0;
-    if ( !async || !count ) return E_INVALIDARG;
-    *count = 0;
-    if ( FAILED( hr = QueryApiImpl( CLSID_XThreadingImpl, IID_IXThreadingImpl, ( void ** )&threading ) ) ) return hr;
-    hr = ( threading )->XAsyncGetResultSize( async, &size );
-    ( threading )->Release();
-    if ( SUCCEEDED( hr ) && size ) return E_UNEXPECTED;
-    return hr;
+    return store_result::count<XStorePackageUpdate>( async, store_updates_identity, count );
 }
 
 HRESULT WINAPI XStoreImpl::XStoreQueryGameAndDlcPackageUpdatesResult( XAsyncBlock *async, UINT32 count,
                                                                       XStorePackageUpdate *packageUpdates )
 {
-    IXThreadingImpl *threading;
-    HRESULT hr;
-    if ( !async || count ) return E_INVALIDARG;
-    if ( FAILED( hr = QueryApiImpl( CLSID_XThreadingImpl, IID_IXThreadingImpl, ( void ** )&threading ) ) ) return hr;
-    hr = ( threading )->XAsyncGetResult( async, store_updates_identity, 0, NULL, NULL );
-    ( threading )->Release();
-    return hr;
+    return store_result::read( async, store_updates_identity, count, packageUpdates );
 }
 
 HRESULT WINAPI XStoreImpl::XStoreDownloadPackageUpdatesAsync( XStoreContextHandle storeContextHandle,
@@ -868,8 +737,7 @@ HRESULT WINAPI XStoreImpl::XStoreDownloadPackageUpdatesAsync( XStoreContextHandl
 
 HRESULT WINAPI XStoreImpl::XStoreDownloadPackageUpdatesResult( XAsyncBlock *async )
 {
-    ( void )0;
-    return E_NOTIMPL;
+    return store_result::status( async, &store_result::download );
 }
 
 HRESULT WINAPI XStoreImpl::XStoreDownloadAndInstallPackageUpdatesAsync( const XStoreContextHandle storeContextHandle,
@@ -883,8 +751,7 @@ HRESULT WINAPI XStoreImpl::XStoreDownloadAndInstallPackageUpdatesAsync( const XS
 
 HRESULT WINAPI XStoreImpl::XStoreDownloadAndInstallPackageUpdatesResult( XAsyncBlock *async )
 {
-    ( void )0;
-    return E_NOTIMPL;
+    return store_result::status( async, &store_result::install_updates );
 }
 
 HRESULT WINAPI XStoreImpl::XStoreDownloadAndInstallPackagesAsync( const XStoreContextHandle storeContextHandle,
@@ -897,21 +764,19 @@ HRESULT WINAPI XStoreImpl::XStoreDownloadAndInstallPackagesAsync( const XStoreCo
 
 HRESULT WINAPI XStoreImpl::XStoreDownloadAndInstallPackagesResultCount( XAsyncBlock *async, UINT32 *count )
 {
-    ( void )0;
-    return E_NOTIMPL;
+    return store_result::count<XStorePackageIdentifier>( async, &store_result::install_packages, count );
 }
 
 HRESULT WINAPI XStoreImpl::XStoreDownloadAndInstallPackagesResult( XAsyncBlock *async, UINT32 count,
-                                                                   char **packageIdentifiers )
+                                                                   XStorePackageIdentifier *packageIdentifiers )
 {
-    ( void )0;
-    return E_NOTIMPL;
+    return store_result::read( async, &store_result::install_packages, count, packageIdentifiers );
 }
 
 HRESULT WINAPI XStoreImpl::XStoreQueryPackageIdentifier( const char *productId, SIZE_T size, char *packageIdentifier )
 {
-    ( void )0;
-    return xpackage_query_identifier( productId, size, packageIdentifier );
+    // Only lookup misses use the Store code. Preserve discovery and argument errors.
+    return xpackage_query_identifier( productId, size, packageIdentifier, E_GAMEPACKAGE_NO_PACKAGE_IDENTIFIER );
 }
 
 HRESULT WINAPI XStoreImpl::XStoreRegisterGameLicenseChanged( XStoreContextHandle storeContextHandle,
@@ -944,8 +809,7 @@ BOOLEAN WINAPI XStoreImpl::XStoreUnregisterPackageLicenseLost( XStoreLicenseHand
 
 BOOLEAN WINAPI XStoreImpl::XStoreIsAvailabilityPurchasable( const XStoreAvailability availability )
 {
-    ( void )0;
-    return FALSE;
+    return catalog_purchasable( availability );
 }
 
 HRESULT WINAPI XStoreImpl::XStoreAcquireLicenseForDurablesAsync( const XStoreContextHandle storeContextHandle,
@@ -970,8 +834,7 @@ HRESULT WINAPI XStoreImpl::XStoreShowAssociatedProductsUIAsync( const XStoreCont
 
 HRESULT WINAPI XStoreImpl::XStoreShowAssociatedProductsUIResult( XAsyncBlock *async )
 {
-    ( void )0;
-    return E_NOTIMPL;
+    return store_result::status( async, &store_result::associated );
 }
 
 HRESULT WINAPI XStoreImpl::XStoreShowProductPageUIAsync( const XStoreContextHandle storeContextHandle,
@@ -983,8 +846,7 @@ HRESULT WINAPI XStoreImpl::XStoreShowProductPageUIAsync( const XStoreContextHand
 
 HRESULT WINAPI XStoreImpl::XStoreShowProductPageUIResult( XAsyncBlock *async )
 {
-    ( void )0;
-    return E_NOTIMPL;
+    return store_result::status( async, &store_result::product_page );
 }
 
 HRESULT WINAPI XStoreImpl::XStoreQueryAssociatedProductsForStoreIdAsync( const XStoreContextHandle storeContextHandle,
@@ -1009,21 +871,19 @@ HRESULT WINAPI XStoreImpl::XStoreQueryPackageUpdatesAsync( XStoreContextHandle s
                                                            const char **packageIdentifiers,
                                                            SIZE_T packageIdentifiersCount, XAsyncBlock *async )
 {
-    ( void )0;
-    return E_NOTIMPL;
+    if ( !packageIdentifiers ) return E_INVALIDARG;
+    return store_updates_begin( storeContextHandle, async, packageIdentifiers, packageIdentifiersCount );
 }
 
 HRESULT WINAPI XStoreImpl::XStoreQueryPackageUpdatesResultCount( XAsyncBlock *async, UINT32 *count )
 {
-    ( void )0;
-    return E_NOTIMPL;
+    return store_result::count<XStorePackageUpdate>( async, &store_result::selected_updates, count );
 }
 
 HRESULT WINAPI XStoreImpl::XStoreQueryPackageUpdatesResult( XAsyncBlock *async, UINT32 count,
                                                             XStorePackageUpdate *packageUpdates )
 {
-    ( void )0;
-    return E_NOTIMPL;
+    return store_result::read( async, &store_result::selected_updates, count, packageUpdates );
 }
 
 HRESULT WINAPI XStoreImpl::XStoreShowGiftingUIAsync( const XStoreContextHandle storeContextHandle,
@@ -1036,8 +896,7 @@ HRESULT WINAPI XStoreImpl::XStoreShowGiftingUIAsync( const XStoreContextHandle s
 
 HRESULT WINAPI XStoreImpl::XStoreShowGiftingUIResult( XAsyncBlock *async )
 {
-    ( void )0;
-    return E_NOTIMPL;
+    return store_result::status( async, &store_result::gifting );
 }
 
 static std::once_flag storeConfigurationOnce;
